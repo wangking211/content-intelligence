@@ -1,13 +1,21 @@
-# CI-BOOTSTRAP-001 — Content Intelligence
-日期：2026-12-04 | 首轮开发任务包 | 面向 Codex / OpenCode
+# Content Intelligence
 
-目标：独立运行的多模态内容采集与共享程序。先跑通新闻与视频，不建设新闻编辑部或知识库。
+Standalone multimodal content collection and sharing toolkit. This repository currently implements the CI-001 bootstrap: package metadata, `ci init`, config validation, and `ci doctor`. Collectors and persistence are planned by `TASKS.md` and are not represented as complete.
 
-## 执行入口
-阅读 ARCHITECTURE.md、CONTRACTS.md、TASKS.md、ACCEPTANCE.md，使用 AGENTS.md 作为执行约束。config.example.yaml 为建议配置，schema/content-item.schema.json 为首轮契约。先审计目标仓库是否存在及当前代码，记录 commit 和目录；若空仓库则初始化。不要改动 ai-platform、MindOS 或其他产品。每项任务提交实现、测试、日志及验收结果；不得以 mock 代替真实验收。
+## Quick start
 
-## 工程位置
-独立仓库建议 wangking211/content-intelligence，与 ai-platform 平级；本包不创建仓库、不包含已实现的程序。若仓库尚不存在，由授权开发者创建。数据目录独立于源码，禁止提交采集数据与凭证。
+Requires Python 3.11+.
 
-## 交付顺序
-CI-001~003 基础 → CI-004~007 采集 → CI-008~010 存储与运行 → CI-014~015 真实闭环。CI-011~013、016~017 延后。每阶段可单独运行。
+```sh
+python -m venv .venv
+. .venv/bin/activate   # Windows: .venv\\Scripts\\Activate.ps1
+python -m pip install -e .
+ci init --config config.yaml
+ci doctor --config config.yaml --json
+```
+
+`ci init` never overwrites an existing file. Relative storage paths resolve from the config file directory. The starter config uses local storage paths; do not commit collected data or credentials.
+
+## Scope
+
+See `TASKS.md` for the staged roadmap and `ACCEPTANCE.md` for real-data acceptance requirements. The current bootstrap does not yet collect sources, store content, or satisfy the real collection acceptance cases.

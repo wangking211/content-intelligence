@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "content-intelligence"
+version = "0.1.0"
+description = "Standalone multimodal content collection and sharing tool"
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6.0,<7", "jsonschema>=4.23,<5"]
+
+[project.scripts]
+ci = "content_intelligence.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/content_intelligence"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
