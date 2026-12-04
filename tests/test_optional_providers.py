@@ -77,7 +77,7 @@ def test_crawl4ai_documented_rest_shape_and_rights_gate(optional_server):
 
 def test_optional_registry_is_static_and_unknown_provider_fails():
     registry = ProviderRegistry({"native_rss": {"enabled": True}}, {"timeout_seconds": 2})
-    assert set(registry.names()) == {"native_rss", "http", "rsshub", "crawl4ai"}
+    assert set(registry.names()) == {"native_rss", "http", "rsshub", "crawl4ai", "agent_reach", "yt_dlp"}
     with pytest.raises(CollectionError, match="not implemented"):
         registry.create("user_supplied.module")
 

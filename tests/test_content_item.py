@@ -36,6 +36,12 @@ def test_rejects_invalid_uri_and_naive_timestamp():
     assert any("fetched_at" in error for error in errors)
 
 
+def test_rejects_credentials_in_url_query():
+    item = sample_item()
+    item["source"]["url"] = "https://example.org/post?access_token=secret"
+    assert any("credential query" in error for error in validate_content_item(item))
+
+
 def test_asset_hash_size_and_path_are_checked(tmp_path):
     content = b"authorized excerpt"
     (tmp_path / "excerpt.txt").write_bytes(content)

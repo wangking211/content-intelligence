@@ -7,15 +7,16 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import yaml
+from content_intelligence.content_item import canonicalize_url
 
 
 class ConfigError(ValueError):
     """Raised when a configuration is invalid."""
 
 
-PROVIDERS = {"native_rss", "http", "rsshub", "crawl4ai", "agent_reach"}
+PROVIDERS = {"native_rss", "http", "rsshub", "crawl4ai", "agent_reach", "yt_dlp"}
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62})$")
-SOURCE_TYPES = {"rss", "atom", "feed", "webpage", "video"}
+SOURCE_TYPES = {"rss", "atom", "feed", "webpage", "video", "audio", "repository", "social_post", "document"}
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -41,6 +42,9 @@ def validate_config(data: dict[str, Any]) -> None:
         raise ConfigError("storage.mode must be file, sqlite, or hybrid")
     if not isinstance(storage.get("root"), str) or not storage["root"].strip():
         raise ConfigError("storage.root must be a non-empty path")
+    _positive_int(storage.get("max_asset_bytes", 25_000_000), "storage.max_asset_bytes")
+    if storage.get("max_asset_bytes", 25_000_000) > 25_000_000:
+        raise ConfigError("storage.max_asset_bytes cannot exceed the 25 MB hard limit")
     providers = data.get("providers", {})
     if not isinstance(providers, dict):
         raise ConfigError("providers must be a mapping")
@@ -49,9 +53,10 @@ def validate_config(data: dict[str, Any]) -> None:
         raise ConfigError(f"providers contains unknown provider(s): {', '.join(sorted(unknown_providers))}")
     provider_fields = {
         "native_rss": {"enabled", "allow_hosts"}, "http": {"enabled", "allow_hosts"},
-        "rsshub": {"enabled", "base_url", "allow_hosts", "allowed_routes", "token_env"},
+        "rsshub": {"enabled", "base_url", "allow_hosts", "allowed_routes", "token_env", "max_pages"},
         "crawl4ai": {"enabled", "base_url", "allow_hosts", "network_isolation", "token_env", "max_output_bytes"},
         "agent_reach": {"enabled", "executable", "timeout_seconds", "max_output_bytes", "allowed_actions", "allowed_channels"},
+        "yt_dlp": {"enabled", "executable", "timeout_seconds", "max_output_bytes", "max_subtitle_bytes", "include_subtitles", "subtitle_languages"},
     }
     for name, settings in providers.items():
         where = f"providers.{name}"
@@ -72,6 +77,7 @@ def validate_config(data: dict[str, Any]) -> None:
             if endpoint_host not in {host.lower() for host in settings.get("allow_hosts", [])}:
                 raise ConfigError(f"{where}.base_url host must appear in exact allow_hosts")
             if name == "rsshub":
+                _positive_int(settings.get("max_pages", 5), f"{where}.max_pages")
                 routes = settings.get("allowed_routes")
                 if not isinstance(routes, list) or not routes or any(not isinstance(route, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", route) or ".." in route.split("/") for route in routes):
                     raise ConfigError(f"{where}.allowed_routes must be explicit safe route paths")
@@ -84,6 +90,23 @@ def validate_config(data: dict[str, Any]) -> None:
                 raise ConfigError(f"{where}.executable is required when enabled")
             _positive_number(settings.get("timeout_seconds", 20), f"{where}.timeout_seconds")
             _positive_int(settings.get("max_output_bytes", 2_000_000), f"{where}.max_output_bytes")
+            actions = settings.get("allowed_actions", ["read"])
+            channels = settings.get("allowed_channels", [])
+            if not isinstance(actions, list) or not actions or any(not isinstance(action, str) for action in actions) or set(actions) != {"read"}:
+                raise ConfigError(f"{where}.allowed_actions supports only the explicit read action")
+            if not isinstance(channels, list) or not channels or any(not isinstance(channel, str) for channel in channels) or set(channels) - {"github", "youtube", "bilibili"}:
+                raise ConfigError(f"{where}.allowed_channels must explicitly list supported public channels")
+        if name == "yt_dlp" and settings.get("enabled"):
+            if not isinstance(settings.get("executable", "yt-dlp"), str) or not settings.get("executable", "yt-dlp").strip():
+                raise ConfigError(f"{where}.executable must be a non-empty command or absolute path")
+            _positive_number(settings.get("timeout_seconds", 30), f"{where}.timeout_seconds")
+            _positive_int(settings.get("max_output_bytes", 10_485_760), f"{where}.max_output_bytes")
+            _positive_int(settings.get("max_subtitle_bytes", 1_000_000), f"{where}.max_subtitle_bytes")
+            if "include_subtitles" in settings and not isinstance(settings["include_subtitles"], bool):
+                raise ConfigError(f"{where}.include_subtitles must be boolean")
+            languages = settings.get("subtitle_languages", ["en", "en.*"])
+            if not isinstance(languages, list) or not languages or any(not isinstance(x, str) or not re.fullmatch(r"[A-Za-z0-9.*_-]{1,32}", x) for x in languages):
+                raise ConfigError(f"{where}.subtitle_languages must be a non-empty list of language selectors")
     policy = data.get("policy", {})
     if not isinstance(policy, dict):
         raise ConfigError("policy must be a mapping")
@@ -95,6 +118,11 @@ def validate_config(data: dict[str, Any]) -> None:
         raise ConfigError("policy.content_mode must be metadata_only or permitted_fulltext")
     if mode == "permitted_fulltext" and not policy.get("permission_basis"):
         raise ConfigError("policy.permission_basis is required for permitted_fulltext")
+    if policy.get("media_download", False) is not False:
+        raise ConfigError("policy.media_download must remain false; this release does not download media")
+    for key in ("respect_source_permissions", "allow_fulltext_when_permitted"):
+        if key in policy and not isinstance(policy[key], bool):
+            raise ConfigError(f"policy.{key} must be boolean")
 
     datasets = data.get("datasets")
     if not isinstance(datasets, list):
@@ -121,7 +149,7 @@ def validate_config(data: dict[str, Any]) -> None:
                 raise ConfigError(f"{source_where} must be a mapping")
             source_fields = {"id", "type", "url", "provider", "enabled", "interval_seconds", "allow_hosts",
                              "route", "title", "platform", "rights_status", "rights_notes", "permission_basis",
-                             "publisher_url"}
+                             "publisher_url", "item_type", "include_subtitles", "subtitle_languages"}
             extra_source = set(source) - source_fields
             if extra_source:
                 raise ConfigError(f"{source_where} has unknown option(s): {', '.join(sorted(extra_source))}")
@@ -143,10 +171,24 @@ def validate_config(data: dict[str, Any]) -> None:
                 raise ConfigError(f"{source_where}.enabled must be boolean")
             if "interval_seconds" in source:
                 _positive_int(source["interval_seconds"], f"{source_where}.interval_seconds")
+            if "item_type" in source and (not isinstance(source["item_type"], str) or source["item_type"] not in {"article", "webpage", "video", "audio", "social_post", "repository", "document", "other"}):
+                raise ConfigError(f"{source_where}.item_type is not a supported ContentItem type")
+            if "include_subtitles" in source and not isinstance(source["include_subtitles"], bool):
+                raise ConfigError(f"{source_where}.include_subtitles must be boolean")
+            if source.get("include_subtitles") and (source.get("rights_status") != "permitted" or not source.get("permission_basis")):
+                raise ConfigError(f"{source_where}.include_subtitles requires permitted rights and permission_basis")
+            if source.get("include_subtitles") and (source["provider"] != "yt_dlp" or not providers.get("yt_dlp", {}).get("enabled") or not providers.get("yt_dlp", {}).get("include_subtitles")):
+                raise ConfigError(f"{source_where}.include_subtitles requires the enabled yt_dlp subtitle adapter")
+            if "subtitle_languages" in source and (not isinstance(source["subtitle_languages"], list) or not source["subtitle_languages"] or any(not isinstance(x, str) or not re.fullmatch(r"[A-Za-z0-9.*_-]{1,32}", x) for x in source["subtitle_languages"])):
+                raise ConfigError(f"{source_where}.subtitle_languages must be a non-empty list of language selectors")
             if source["provider"] == "native_rss" and source["type"] not in {"rss", "atom", "feed"}:
                 raise ConfigError(f"{source_where}: native_rss supports feed source types only")
             if source["provider"] == "http" and source["type"] not in {"webpage", "video"}:
                 raise ConfigError(f"{source_where}: http supports webpage or video source types")
+            if source["provider"] == "agent_reach" and source["type"] not in {"video", "repository", "social_post"}:
+                raise ConfigError(f"{source_where}: agent_reach supports video, repository or social_post")
+            if source["provider"] == "yt_dlp" and source["type"] != "video":
+                raise ConfigError(f"{source_where}: yt_dlp supports video sources only")
             if source["provider"] == "rsshub":
                 if source["type"] not in {"rss", "atom", "feed"}:
                     raise ConfigError(f"{source_where}: rsshub supports feed source types only")
@@ -175,6 +217,10 @@ def _validate_source_url(value: Any, field: str) -> None:
         raise ConfigError(f"{field} must be an absolute HTTP(S) URL")
     if parts.username is not None or parts.password is not None:
         raise ConfigError(f"{field} must not include credentials")
+    try:
+        canonicalize_url(value)
+    except ValueError as exc:
+        raise ConfigError(f"{field} must not include credential query parameters") from exc
 
 
 def _positive_int(value: Any, field: str) -> None:

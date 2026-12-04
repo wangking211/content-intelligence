@@ -1,6 +1,6 @@
 # Content Intelligence
 
-Standalone multimodal content collection and sharing toolkit. Current scope includes `ci init` / `ci doctor`, ContentItem v1 validation, Dataset/Source config validation, File/SQLite/Hybrid storage with recovery behavior, native RSS/Atom and bounded HTTP collection, opt-in RSSHub/Crawl4AI adapters, and read-only exports/snapshots. Agent Reach is recognized but remains unsupported until a verified adapter is delivered.
+Standalone multimodal content collection and sharing toolkit. Current scope includes `ci init` / `ci doctor`, an additive ContentItem v1 multimodal contract, File/SQLite/Hybrid storage with recovery, native RSS/Atom and bounded HTTP collection, opt-in RSSHub/Crawl4AI/Agent Reach/yt-dlp adapters, podcast enclosure metadata, video metadata and explicitly permitted subtitle assets, and read-only exports/snapshots. Optional tools remain disabled unless configured and installed by the operator.
 
 ## Quick start
 
@@ -22,14 +22,14 @@ ci snapshot --config config.yaml --output ./exports/snapshot.sqlite
 
 ## Collection policy and security
 
-Native providers support RSS 2.0, Atom, and HTTP(S) webpages. Private, loopback, and link-local addresses are denied unless the exact hostname is allowlisted for a local fixture or explicitly authorized service. Redirects are revalidated, DNS addresses are pinned to the connection, response size/redirect limits apply, and credentials in URLs are denied. Metadata only is the default; full text requires a source marked `rights_status: permitted` with a `permission_basis`. Optional external providers remain disabled and unsupported providers report that state explicitly.
+Native providers support RSS 2.0, Atom, and HTTP(S) webpages. Private, loopback, and link-local addresses are denied unless the exact hostname is allowlisted for a local fixture or explicitly authorized service. Redirects are revalidated, DNS addresses are pinned to the connection, response size/redirect limits apply, and credentials in URLs are denied. Metadata only is the default; full text requires `rights_status: permitted` and a `permission_basis`. Agent Reach is read-only with explicit channel allowlists; yt-dlp metadata mode never downloads media. Subtitle files require an additional provider and source opt-in plus permitted rights. No provider is auto-installed.
 
 ## Content and storage APIs
 
 `content_intelligence.content_item.validate_content_item(item, asset_root=...)` validates schema, timestamp/URL rules, safe asset paths, and optional asset hashes/sizes. Semantic hashes omit fetch time, provider, revision, and storage path. `content_intelligence.storage.open_storage(mode, root, sqlite_path)` supports `file`, `sqlite`, and `hybrid`; one writer is enforced with process-released OS locks. SQLite is authoritative for Hybrid revisions and memberships. Reads default to latest committed items; history is explicit.
 
-Exports publish immutable format-specific generations and a manifest pointer. Permitted full text is stored as a separately hashed content asset; it is never hidden in the summary. `examples/read_exports.py` reads JSONL or SQLite snapshots using only Python's standard library and emits source links; it does not import this package.
+Exports publish immutable format-specific generations and a manifest pointer. Permitted text/subtitles are stored as separately hashed content assets; unknown/restricted feed descriptions are not saved as summaries. File and Hybrid assets are atomically streamed under revision-scoped paths (25 MB default cap); SQLite-only assets are capped at 1 MiB. Hybrid externalizes larger files. Rights downgrades detach older protected asset references and quarantine unreferenced files. `examples/read_exports.py` reads JSONL or SQLite snapshots using only Python's standard library and verifies assets; it does not import this package.
 
 ## Scope
 
-Optional provider configuration, backup/restore notes, and live-verification limits are in [`docs/providers-and-operations.md`](docs/providers-and-operations.md). See `TASKS.md`, `ACCEPTANCE.md`, and `REPORT.md` for implementation and acceptance status. Live optional-service acceptance, Linux/current remote CI evidence, migration against a supplied live database, tombstones, recurring scheduling, and sustained reliability evaluation remain outstanding.
+Optional provider configuration, permissions, backup/restore notes, and live-verification limits are in [`docs/providers-and-operations.md`](docs/providers-and-operations.md). See `TASKS.md`, `ACCEPTANCE.md`, and `REPORT.md` for implementation and acceptance status. Live upstream/video acceptance, Linux/current remote CI evidence, migration against a supplied live database, tombstones, recurring scheduling, and sustained reliability evaluation remain outstanding.

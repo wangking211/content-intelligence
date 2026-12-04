@@ -20,8 +20,11 @@ class StorageError(RuntimeError):
     pass
 
 
+MAX_FILE_ASSET_BYTES = 25_000_000
+
+
 class Storage(Protocol):
-    def put(self, dataset: str, item: dict[str, Any]) -> str: ...
+    def put(self, dataset: str, item: dict[str, Any], asset_payloads: dict[str, Any] | None = None) -> str: ...
     def get(self, identity: str, revision: int | None = None) -> dict[str, Any] | None: ...
     def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False) -> list[dict[str, Any]]: ...
     def checkpoint(self, source_id: str, value: str) -> None: ...
@@ -62,9 +65,11 @@ class _SingleWriter:
 
 
 class FileStorage:
-    def __init__(self, root: str | Path, read_only: bool = False, indexed: bool = True):
+    def __init__(self, root: str | Path, read_only: bool = False, indexed: bool = True,
+                 max_asset_bytes: int = MAX_FILE_ASSET_BYTES):
         self.root = Path(root).resolve()
         self.indexed = indexed
+        self.max_asset_bytes = min(max_asset_bytes, MAX_FILE_ASSET_BYTES)
         if not read_only:
             self.root.mkdir(parents=True, exist_ok=True)
         self._lock = None if read_only else _SingleWriter(self.root / ".file-writer.lock")
@@ -74,9 +79,10 @@ class FileStorage:
             if not read_only:
                 self._publish_catalog(catalog)
                 self._quarantine_orphans(catalog)
+                self._quarantine_unreferenced_assets(catalog)
                 self._sync_pointers(catalog)
 
-    def put(self, dataset: str, item: dict[str, Any]) -> str:
+    def put(self, dataset: str, item: dict[str, Any], asset_payloads: dict[str, Any] | None = None) -> str:
         errors = validate_content_item(item)
         if errors:
             raise StorageError("invalid ContentItem: " + "; ".join(errors))
@@ -85,7 +91,14 @@ class FileStorage:
         seen_at = _now()
         with self._mutex:
             catalog = self._catalog()
+            _check_dataset_visibility(dataset, identity, item, catalog["datasets"])
             existing = self._latest(identity, catalog)
+            if existing:
+                previous = self.get(identity, existing["revision"])
+                if previous and _assets_requiring_revocation(previous, item):
+                    self._revoke_file_history(identity, catalog, item)
+                    catalog = self._catalog()
+                    self._quarantine_unreferenced_assets(catalog)
             memberships = {dataset}
             for member, member_items in catalog["datasets"].items():
                 if identity in member_items:
@@ -105,9 +118,11 @@ class FileStorage:
                 self._sync_pointers(catalog, memberships, identity)
                 return "unchanged"
             revision = existing["revision"] + 1 if existing else 1
-            stored, body = _storage_payload(item, identity, revision, digest)
-            if body is not None:
-                _atomic_bytes(self.root / stored["assets"][-1]["path"], body)
+            stored, payloads = _storage_payload(item, identity, revision, digest, asset_payloads, self.max_asset_bytes)
+            descriptors = {asset["path"]: asset for asset in stored["assets"]}
+            for asset_path, payload in payloads.items():
+                descriptor = descriptors[asset_path]
+                _atomic_copy_payload(self.root, asset_path, payload, descriptor["sha256"], descriptor["size_bytes"])
             for member in memberships:
                 _atomic_json(self._item_path(member, identity, revision), stored)
                 catalog["datasets"].setdefault(member, {})[identity] = {
@@ -271,11 +286,42 @@ class FileStorage:
                 quarantine.mkdir(parents=True, exist_ok=True)
                 os.replace(path, quarantine / f"{dataset}-{identity}-{revision}-{os.urandom(4).hex()}.json")
 
+    def _quarantine_unreferenced_assets(self, catalog: dict[str, Any]) -> None:
+        referenced = set()
+        datasets_root = self.root / "datasets"
+        for item_path in datasets_root.glob("*/items/*/*/item.json") if datasets_root.exists() else []:
+            dataset, identity, revision = item_path.parents[3].name, item_path.parents[1].name, int(item_path.parent.name)
+            latest = catalog["datasets"].get(dataset, {}).get(identity, {}).get("revision", 0)
+            if 0 < revision <= latest:
+                try:
+                    referenced.update(asset["path"] for asset in json.loads(item_path.read_text(encoding="utf-8")).get("assets", []))
+                except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                    continue
+        _quarantine_unreferenced_assets(self.root, referenced)
+
+    def _revoke_file_history(self, identity: str, catalog: dict[str, Any], incoming: dict[str, Any]) -> None:
+        for dataset, records in catalog["datasets"].items():
+            record = records.get(identity)
+            if not record:
+                continue
+            base = self.root / "datasets" / dataset / "items" / identity
+            for item_path in base.glob("*/item.json"):
+                try:
+                    historical = json.loads(item_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, json.JSONDecodeError):
+                    continue
+                updated, revoked = _strip_revoked_assets(historical, incoming)
+                if revoked:
+                    _atomic_json(item_path, updated)
+
 
 class SQLiteStorage:
-    def __init__(self, path: str | Path, read_only: bool = False):
+    def __init__(self, path: str | Path, read_only: bool = False,
+                 max_asset_bytes: int = 1_048_576, external_asset_root: str | Path | None = None):
         self.path = Path(path).resolve()
         self.read_only = read_only
+        self.max_asset_bytes = min(max_asset_bytes, 1_048_576)
+        self.external_asset_root = Path(external_asset_root).resolve() if external_asset_root else None
         if not read_only:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = None if read_only else _SingleWriter(self.path.with_name(self.path.name + ".writer.lock"))
@@ -346,7 +392,7 @@ class SQLiteStorage:
             self.db.commit()
         self._mutex = threading.Lock()
 
-    def put(self, dataset: str, item: dict[str, Any]) -> str:
+    def put(self, dataset: str, item: dict[str, Any], asset_payloads: dict[str, Any] | None = None) -> str:
         if self.read_only:
             raise StorageError("storage opened read-only")
         errors = validate_content_item(item)
@@ -356,19 +402,38 @@ class SQLiteStorage:
         digest = content_revision_hash(item)
         seen_at = _now()
         with self._mutex, self.db:
-            row = self.db.execute("SELECT revision,content_hash FROM items WHERE identity=? ORDER BY revision DESC LIMIT 1", (identity,)).fetchone()
+            memberships = {row[0] for row in self.db.execute("SELECT dataset FROM dataset_items WHERE identity=?", (identity,))}
+            _check_dataset_visibility(dataset, identity, item, {member: {identity: True} for member in memberships})
+            row = self.db.execute("SELECT revision,content_hash,payload FROM items WHERE identity=? ORDER BY revision DESC LIMIT 1", (identity,)).fetchone()
             if row and row["content_hash"] == digest:
                 self.db.execute("INSERT OR IGNORE INTO dataset_items(dataset,identity) VALUES(?,?)", (dataset, identity))
                 self.db.execute("UPDATE items SET last_seen=? WHERE identity=? AND revision=?", (seen_at, identity, row["revision"]))
                 return "unchanged"
+            if row:
+                incoming = {**item, "assets": list(item.get("assets", []))}
+                for old_row in self.db.execute("SELECT revision,payload FROM items WHERE identity=?", (identity,)).fetchall():
+                    historical = json.loads(old_row["payload"])
+                    updated, revoked = _strip_revoked_assets(historical, incoming)
+                    if revoked:
+                        self.db.execute("UPDATE items SET payload=? WHERE identity=? AND revision=?",
+                                         (json.dumps(updated, ensure_ascii=False), identity, old_row["revision"]))
+                        self.db.executemany("DELETE FROM content_assets WHERE identity=? AND revision=? AND path=?",
+                                            [(identity, old_row["revision"], path) for path in revoked])
             revision = row["revision"] + 1 if row else 1
-            stored, body = _storage_payload(item, identity, revision, digest)
-            if body is not None and len(body) > 1_048_576:
-                raise StorageError("SQLite storage limits permitted text assets to 1 MiB")
+            stored, payloads = _storage_payload(item, identity, revision, digest, asset_payloads, MAX_FILE_ASSET_BYTES)
             payload = json.dumps(stored, ensure_ascii=False)
             self.db.execute("INSERT INTO items(identity,revision,content_hash,payload,last_seen) VALUES(?,?,?,?,?)", (identity, revision, digest, payload, seen_at))
-            if body is not None:
-                asset = stored["assets"][-1]
+            for asset in stored["assets"]:
+                if asset["path"] not in payloads:
+                    continue
+                _, asset_size = _payload_digest(payloads[asset["path"]], MAX_FILE_ASSET_BYTES)
+                if asset_size > self.max_asset_bytes:
+                    if self.external_asset_root is None:
+                        raise StorageError("SQLite storage limits individual assets to 1 MiB; use file or hybrid mode for larger assets")
+                    continue
+                body = _payload_to_bytes(payloads[asset["path"]], self.max_asset_bytes)
+                if len(body) != asset["size_bytes"] or __import__("hashlib").sha256(body).hexdigest() != asset["sha256"]:
+                    raise StorageError(f"asset changed while being stored: {asset['path']}")
                 self.db.execute("INSERT INTO content_assets(identity,revision,path,mime,sha256,size_bytes,rights_status,content) VALUES(?,?,?,?,?,?,?,?)",
                                 (identity, revision, asset["path"], asset["mime"], asset["sha256"], asset["size_bytes"], asset["rights_status"], body))
             self.db.execute("INSERT OR IGNORE INTO dataset_items(dataset,identity) VALUES(?,?)", (dataset, identity))
@@ -420,12 +485,14 @@ class SQLiteStorage:
 
 class HybridStorage:
     """Write immutable files first, then publish their index transactionally."""
-    def __init__(self, root: str | Path, sqlite_path: str | Path | None = None, read_only: bool = False):
+    def __init__(self, root: str | Path, sqlite_path: str | Path | None = None, read_only: bool = False,
+                 max_asset_bytes: int = MAX_FILE_ASSET_BYTES):
         self.root = Path(root).resolve()
-        self.files = FileStorage(self.root, read_only=read_only, indexed=False)
+        self.files = FileStorage(self.root, read_only=read_only, indexed=False, max_asset_bytes=max_asset_bytes)
         db_path = Path(sqlite_path) if sqlite_path else self.root / "index.sqlite"
         try:
-            self.index = SQLiteStorage(db_path, read_only=read_only)
+            self.index = SQLiteStorage(db_path, read_only=read_only, external_asset_root=self.root,
+                                       max_asset_bytes=min(max_asset_bytes, 1_048_576))
         except Exception:
             self.files.close()
             raise
@@ -437,27 +504,34 @@ class HybridStorage:
                 self.files.close()
                 raise
 
-    def put(self, dataset: str, item: dict[str, Any]) -> str:
+    def put(self, dataset: str, item: dict[str, Any], asset_payloads: dict[str, Any] | None = None) -> str:
         identity = content_identity(item)
         digest = content_revision_hash(item)
         current = self.index.get(identity)
         revision = current["revision"] if current and current.get("content_hash") == digest else (current["revision"] + 1 if current else 1)
-        stored, body = _storage_payload(item, identity, revision, digest)
+        stored, payloads = _storage_payload(item, identity, revision, digest, asset_payloads, self.files.max_asset_bytes)
         # Write an unreachable immutable revision before committing its public index row.
         staged_item = self.files._item_path(dataset, identity, revision)
         if not staged_item.exists():
             _atomic_json(staged_item, stored)
-        if body is not None:
-            _atomic_bytes(self.root / stored["assets"][-1]["path"], body)
-        status = self.index.put(dataset, item)
+        descriptors = {asset["path"]: asset for asset in stored["assets"]}
+        for asset_path, payload in payloads.items():
+            descriptor = descriptors[asset_path]
+            _atomic_copy_payload(self.root, asset_path, payload, descriptor["sha256"], descriptor["size_bytes"])
+        status = self.index.put(dataset, item, asset_payloads)
         committed = self.index.get(identity, revision)
         if committed is None:
             raise StorageError("SQLite commit did not expose the staged revision")
         memberships = [row[0] for row in self.index.db.execute("SELECT dataset FROM dataset_items WHERE identity=?", (identity,))]
+        history = [(rev, json.loads(payload)) for rev, payload in self.index.db.execute(
+            "SELECT revision,payload FROM items WHERE identity=? ORDER BY revision", (identity,))]
         for member in memberships:
-            _atomic_json(self.files._item_path(member, identity, revision), committed)
+            for old_revision, old_item in history:
+                _atomic_json(self.files._item_path(member, identity, old_revision), old_item)
             _atomic_json(self.files.root / "datasets" / member / "items" / identity / "latest.json",
                          {"revision": revision, "content_hash": digest, "last_seen": committed.get("last_seen")})
+        referenced = {asset["path"] for _, old_item in history for asset in old_item.get("assets", [])}
+        _quarantine_unreferenced_assets(self.root, referenced)
         return status
 
     def get(self, identity: str, revision: int | None = None) -> dict[str, Any] | None:
@@ -508,15 +582,24 @@ class HybridStorage:
                 _atomic_json(path, latest)
             _atomic_json(path.parent.parent / "latest.json",
                          {"revision": latest["revision"], "content_hash": latest["content_hash"], "last_seen": latest.get("last_seen")})
+        referenced = {row[0] for row in self.index.db.execute("SELECT path FROM content_assets")}
+        for payload, in self.index.db.execute("SELECT payload FROM items"):
+            try:
+                referenced.update(asset["path"] for asset in json.loads(payload).get("assets", []))
+            except (ValueError, TypeError, KeyError):
+                continue
+        _quarantine_unreferenced_assets(self.root, referenced)
 
 
-def open_storage(mode: str, root: str | Path, sqlite_path: str | Path | None = None, read_only: bool = False) -> Storage:
+def open_storage(mode: str, root: str | Path, sqlite_path: str | Path | None = None,
+                 read_only: bool = False, max_asset_bytes: int = MAX_FILE_ASSET_BYTES) -> Storage:
     if mode == "file":
-        return FileStorage(root, read_only=read_only)
+        return FileStorage(root, read_only=read_only, max_asset_bytes=max_asset_bytes)
     if mode == "sqlite":
-        return SQLiteStorage(sqlite_path or Path(root) / "index.sqlite", read_only=read_only)
+        return SQLiteStorage(sqlite_path or Path(root) / "index.sqlite", read_only=read_only,
+                             max_asset_bytes=min(max_asset_bytes, 1_048_576))
     if mode == "hybrid":
-        return HybridStorage(root, sqlite_path, read_only=read_only)
+        return HybridStorage(root, sqlite_path, read_only=read_only, max_asset_bytes=max_asset_bytes)
     raise ValueError(f"unsupported storage mode: {mode}")
 
 
@@ -534,22 +617,189 @@ def _atomic_json(path: Path, value: Any) -> None:
         raise
 
 
-def _storage_payload(item: dict[str, Any], identity: str, revision: int, digest: str) -> tuple[dict[str, Any], bytes | None]:
+def _storage_payload(item: dict[str, Any], identity: str, revision: int, digest: str,
+                     asset_payloads: dict[str, Any] | None = None,
+                     max_asset_bytes: int = MAX_FILE_ASSET_BYTES) -> tuple[dict[str, Any], dict[str, Any]]:
     stored = {**item, "id": identity, "revision": revision, "content_hash": digest}
     stored["assets"] = [dict(asset) for asset in item.get("assets", [])]
+    stored.pop("_asset_payloads", None)
+    payloads = dict(asset_payloads or item.get("_asset_payloads", {}))
     body_value = stored.pop("content_text", None)
-    if body_value is None:
-        return stored, None
-    rights = stored.get("rights", {})
-    if rights.get("status") != "permitted" or not rights.get("permission_basis"):
-        raise StorageError("full text requires permitted rights and a permission_basis")
-    body = body_value.encode("utf-8") if isinstance(body_value, str) else bytes(body_value)
-    asset_path = f"assets/{identity}/{revision}/content.md"
-    asset = {"type": "text", "path": asset_path, "mime": "text/markdown; charset=utf-8",
-             "sha256": __import__("hashlib").sha256(body).hexdigest(), "size_bytes": len(body),
-             "rights_status": "permitted"}
-    stored.setdefault("assets", []).append(asset)
-    return stored, body
+    if body_value is not None:
+        rights = stored.get("rights", {})
+        if rights.get("status") != "permitted" or not rights.get("permission_basis"):
+            raise StorageError("full text requires permitted rights and a permission_basis")
+        body = body_value.encode("utf-8") if isinstance(body_value, str) else bytes(body_value)
+        asset_path = f"assets/{identity}/{revision}/content.md"
+        asset = {"type": "text", "path": asset_path, "mime": "text/markdown; charset=utf-8",
+                 "sha256": __import__("hashlib").sha256(body).hexdigest(), "size_bytes": len(body),
+                 "rights_status": "permitted", "permission_basis": rights["permission_basis"]}
+        stored["assets"] = [asset for asset in stored["assets"] if asset.get("path") != asset_path]
+        stored["assets"].append(asset)
+        payloads[asset_path] = body
+    prefix = f"assets/{identity}/{revision}/"
+    rewritten = {}
+    for old_path, payload in payloads.items():
+        from content_intelligence.content_item import _is_safe_relative_asset_path
+        if not _is_safe_relative_asset_path(old_path):
+            raise StorageError("asset path must be a safe relative POSIX path")
+        new_path = old_path if old_path.startswith(prefix) else prefix + old_path.lstrip("/")
+        if new_path != old_path:
+            for asset in stored["assets"]:
+                if asset.get("path") == old_path:
+                    asset["path"] = new_path
+        rewritten[new_path] = payload
+    payloads = rewritten
+    known_paths = {asset["path"]: asset for asset in stored["assets"]}
+    extra = set(payloads) - set(known_paths)
+    if extra:
+        raise StorageError("asset payload has no matching ContentItem asset descriptor")
+    for asset_path, payload in payloads.items():
+        asset = known_paths[asset_path]
+        rights = stored.get("rights", {})
+        if asset.get("rights_status") != "permitted" or not (asset.get("permission_basis") or rights.get("permission_basis")):
+            raise StorageError("asset bytes require permitted rights and a permission_basis")
+        digest_actual, size_actual = _payload_digest(payload, max_asset_bytes)
+        if digest_actual != asset["sha256"] or size_actual != asset["size_bytes"]:
+            raise StorageError(f"asset integrity mismatch: {asset_path}")
+    return stored, payloads
+
+
+def _payload_digest(payload: Any, limit: int | None = None) -> tuple[str, int]:
+    import hashlib
+    digest = hashlib.sha256()
+    size = 0
+    if isinstance(payload, (bytes, bytearray, memoryview)):
+        chunks = (bytes(payload),)
+    elif isinstance(payload, (str, Path)):
+        path = Path(payload)
+        def read_chunks():
+            with path.open("rb") as stream:
+                yield from iter(lambda: stream.read(1024 * 1024), b"")
+        chunks = read_chunks()
+    else:
+        raise StorageError("asset payload must be bytes or a local file path")
+    for chunk in chunks:
+        digest.update(chunk)
+        size += len(chunk)
+        if limit is not None and size > limit:
+            raise StorageError(f"asset exceeds the {limit}-byte storage limit")
+    return digest.hexdigest(), size
+
+
+def _payload_to_bytes(payload: Any, limit: int) -> bytes:
+    _, size = _payload_digest(payload, limit)
+    if size > limit:
+        raise StorageError(f"SQLite asset limit is {limit} bytes")
+    if isinstance(payload, (bytes, bytearray, memoryview)):
+        return bytes(payload)
+    return Path(payload).read_bytes()
+
+
+def _atomic_copy_payload(root: Path, relative_path: str, payload: Any,
+                         expected_sha256: str | None = None, expected_size: int | None = None) -> None:
+    from content_intelligence.content_item import _is_safe_relative_asset_path
+    if not _is_safe_relative_asset_path(relative_path):
+        raise StorageError("asset path must be a safe relative POSIX path")
+    target = (root / Path(*relative_path.split("/"))).resolve()
+    if not target.is_relative_to(root.resolve()):
+        raise StorageError("asset path escapes storage root")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".staging-asset-", dir=target.parent)
+    try:
+        import hashlib
+        digest = hashlib.sha256()
+        size = 0
+        with os.fdopen(fd, "wb") as output:
+            if isinstance(payload, (bytes, bytearray, memoryview)):
+                block = bytes(payload)
+                output.write(block); digest.update(block); size = len(block)
+            else:
+                with Path(payload).open("rb") as source:
+                    for block in iter(lambda: source.read(1024 * 1024), b""):
+                        output.write(block); digest.update(block); size += len(block)
+            output.flush(); os.fsync(output.fileno())
+        if expected_sha256 and (digest.hexdigest() != expected_sha256 or (expected_size is not None and size != expected_size)):
+            raise StorageError("asset changed while being stored")
+        os.replace(temp_name, target)
+    except Exception:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
+
+
+def _quarantine_unreferenced_assets(root: Path, referenced: set[str]) -> None:
+    asset_root = root / "assets"
+    if not asset_root.exists():
+        return
+    quarantine = root / "quarantine" / "assets"
+    for path in list(asset_root.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            relative = path.relative_to(root).as_posix()
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root.resolve()):
+                continue
+        except (OSError, ValueError):
+            continue
+        if relative in referenced and not path.name.startswith(".staging-asset-"):
+            continue
+        quarantine.mkdir(parents=True, exist_ok=True)
+        import hashlib
+        token = hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16]
+        destination = quarantine / f"{token}-{path.name}"
+        if destination.exists():
+            destination = quarantine / f"{token}-{os.urandom(4).hex()}-{path.name}"
+        os.replace(path, destination)
+
+
+def _check_dataset_visibility(dataset: str, identity: str, item: dict[str, Any], memberships: dict[str, Any]) -> None:
+    protected = item.get("rights", {}).get("status") in {"permitted", "restricted"} or any(
+        asset.get("rights_status") in {"permitted", "restricted"} for asset in item.get("assets", [])
+        if isinstance(asset, dict))
+    if protected and any(member != dataset and identity in records for member, records in memberships.items()):
+        raise StorageError("rights-protected content cannot be shared across datasets")
+
+
+def _assets_requiring_revocation(previous: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    _, revoked = _strip_revoked_assets(previous, incoming)
+    return bool(revoked)
+
+
+def _strip_revoked_assets(previous: dict[str, Any], incoming: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    old_rights, new_rights = previous.get("rights", {}), incoming.get("rights", {})
+    item_permission_lost = (old_rights.get("status") == "permitted" and
+        (new_rights.get("status") != "permitted" or old_rights.get("permission_basis") != new_rights.get("permission_basis")))
+    new_asset_signatures = set()
+    for asset in incoming.get("assets", []):
+        if isinstance(asset, dict) and asset.get("rights_status") == "permitted":
+            new_asset_signatures.add((asset.get("type"), asset.get("sha256"),
+                                      asset.get("permission_basis") or new_rights.get("permission_basis")))
+    content_text = incoming.get("content_text")
+    if content_text is not None and new_rights.get("status") == "permitted" and new_rights.get("permission_basis"):
+        import hashlib
+        body = content_text.encode("utf-8") if isinstance(content_text, str) else bytes(content_text)
+        new_asset_signatures.add(("text", hashlib.sha256(body).hexdigest(), new_rights.get("permission_basis")))
+    retained, revoked_paths, revoked_hashes = [], [], []
+    for asset in previous.get("assets", []):
+        if not isinstance(asset, dict) or asset.get("rights_status") != "permitted":
+            retained.append(asset)
+            continue
+        signature = (asset.get("type"), asset.get("sha256"),
+                     asset.get("permission_basis") or old_rights.get("permission_basis"))
+        should_revoke = item_permission_lost or signature not in new_asset_signatures
+        if should_revoke:
+            revoked_paths.append(asset.get("path"))
+            revoked_hashes.append(asset.get("sha256"))
+        else:
+            retained.append(asset)
+    if not revoked_paths:
+        return previous, []
+    updated = {**previous, "assets": retained, "metadata": dict(previous.get("metadata", {}))}
+    updated["metadata"].pop("summary", None)
+    updated["metadata"]["rights_revoked_at"] = _now()
+    updated["metadata"]["revoked_asset_sha256"] = revoked_hashes
+    return updated, revoked_paths
 
 
 def _atomic_bytes(path: Path, content: bytes) -> None:

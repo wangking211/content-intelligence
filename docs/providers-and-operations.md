@@ -2,13 +2,45 @@
 
 ## Provider boundaries
 
-Native RSS/Atom and HTTP providers are the baseline and do not require an external service. `rsshub` and `crawl4ai` are opt-in HTTP adapters registered in a static allowlist. `agent_reach` is recognized in configuration so `ci doctor` can report it, but it has no executable adapter and remains `UNSUPPORTED`; enabling it does not run an arbitrary command.
+Native RSS/Atom and HTTP providers are the baseline and do not require an external service. RSSHub and Crawl4AI are opt-in HTTP adapters. Agent Reach and yt-dlp are opt-in command adapters invoked with argument arrays and no shell. Agent Reach only permits the `read` action for explicitly allowlisted GitHub, YouTube, or Bilibili channels. yt-dlp runs in single-video JSON mode and never downloads media; subtitle download is a separate explicit opt-in.
 
 Optional services are never installed, started, or upgraded by Content Intelligence. Pin and operate them separately. The adapter does not claim a service version from an endpoint response. For an operator-managed RSSHub, configure the exact base hostname under `providers.rsshub.allow_hosts` and enumerate each permitted route in `allowed_routes`; source `route` must exactly match that list. The adapter requests `/healthz`, sends conditional feed headers, and uses the shared bounded RSS/Atom parser.
 
 Crawl4AI uses its documented REST `/health` and `POST /crawl` API. Configure the exact service hostname under `providers.crawl4ai.allow_hosts`; set `network_isolation: true` only after the service is isolated from private networks by deployment policy. The adapter checks that the target is public before passing it to the crawler. This check cannot replace network isolation at the crawler host: configure egress restrictions there as well. Set `max_output_bytes` to bound the response.
 
 For either provider, set `token_env` to the name of an environment variable, never to the token value. The CLI does not print provider request headers. Do not put credentials in source URLs. Provider failures are isolated to the source and are included in collection job reports; the native providers remain usable when an optional service is absent.
+
+Agent Reach requires an operator-installed, pinned `agent-reach` executable. Configure `allowed_actions: [read]` and a narrow `allowed_channels` list. The adapter invokes the documented `agent-reach channels`, `agent-reach --version` (best effort), and `agent-reach read URL` commands with a temporary home/config directory, bounded output/deadline, and no inherited account cookies or API keys. It accepts JSON records with recognized fields or Markdown with a heading; other output is `PARSE_FAILED`. The upstream project can access user sessions when configured; this adapter's isolated home avoids importing an existing browser session. Public URL screening on the input does not prove egress filtering of child processes, so run optional command providers behind operator-controlled egress rules where that is required.
+
+yt-dlp's metadata call uses `--ignore-config --no-playlist --dump-single-json --skip-download`. `--ignore-config` prevents user/system config files from silently enabling downloads or credentials. Subtitle files are fetched only when all of these are true: the provider is enabled with `include_subtitles: true`, the source has `include_subtitles: true`, `rights_status: permitted`, and a non-empty `permission_basis`. The source can narrow `subtitle_languages`; VTT files are size-limited, hashed, and parsed to ordered millisecond segments. No video/audio media download, transcription, or DRM/access-control bypass is implemented.
+
+Example video source (the sample URL and license text are illustrative; replace with an authorized public URL and actual rights evidence):
+
+```yaml
+providers:
+  agent_reach:
+    enabled: true
+    executable: agent-reach
+    allowed_actions: [read]
+    allowed_channels: [youtube, github]
+  yt_dlp:
+    enabled: true
+    executable: yt-dlp
+    include_subtitles: true
+    subtitle_languages: [en, 'en.*']
+datasets:
+  - id: ai-video
+    sources:
+      - id: public-video
+        type: video
+        provider: yt_dlp
+        url: https://www.youtube.com/watch?v=REPLACE_WITH_AUTHORIZED_VIDEO
+        rights_status: permitted
+        permission_basis: REPLACE_WITH_ACTUAL_PERMISSION_BASIS
+        include_subtitles: true
+```
+
+Do not enable subtitle collection by copying this example verbatim. Use a real permission basis and source policy.
 
 Example only (values must match the operator's deployment):
 
@@ -41,14 +73,17 @@ Exports are immutable generation files. The per-format manifest is written last 
 
 Full text is stored only when rights are `permitted` and a `permission_basis` is present. SQLite accepts text assets up to 1 MiB; file and Hybrid store text under the revision's asset path. Metadata-only remains the default. There is no delete/tombstone command or recurring scheduler in this release.
 
+All binary/text assets are streamed to a temporary file, fsynced, checked against declared SHA-256 and byte size, then atomically published under an identity/revision-scoped relative path. The configurable `storage.max_asset_bytes` hard limit defaults to 25 MB. SQLite-only mode is capped at 1 MiB per asset; Hybrid stores assets above that threshold in its file root and keeps their descriptors in SQLite. A rights downgrade or changed permission basis detaches old permitted asset references from history, removes SQLite BLOBs, and moves unreferenced file bytes to quarantine. Protected items cannot be shared across datasets in this release; use separate stores until a dataset-level ACL exists.
+
 ## Service checks and evidence limits
 
 `ci doctor --probe --json` reports optional providers as `available`, `unavailable`, `not_probed`, or `unsupported`. A successful fixture test validates the adapter contract only; it is not evidence that a deployed service is available, correctly isolated, or compatible with a pinned release.
 
-At the CI-NEXT-003 run, the environment had no `docker` or `agent-reach` executable, and no operator-provided RSSHub/Crawl4AI endpoint or credentials. Therefore live optional-service checks and deployment-version pinning are blocked. Install and pin these services through the deployment owner, then configure authorized endpoints and rerun `ci doctor --probe` plus a small permitted source collection. Do not treat the Crawl4AI `network_isolation` configuration flag as proof of actual network isolation.
+At the CI-NEXT-004 run, Docker, Agent Reach, and yt-dlp executables were absent; no operator RSSHub/Crawl4AI endpoint or credentials were provided. Therefore live optional-provider checks, service version pins, real video samples, and deployment egress tests are blocked. The task implementation does not install these programs. An operator should pin/install them independently, configure authorized endpoints/channels, then rerun `ci doctor --probe` and a small permitted collection. Do not treat the Crawl4AI `network_isolation` configuration flag as proof of actual network isolation.
 
 Official API references used for the adapter contract:
 
 - [RSSHub project and deployment documentation](https://github.com/DIYgod/RSSHub) and [RSSHub route documentation](https://docs.rsshub.app/).
 - [Crawl4AI self-hosting and REST API](https://docs.crawl4ai.com/core/self-hosting/).
-- [Agent-Reach documentation](https://github.com/Panniantong/Agent-Reach/blob/main/docs/README_en.md); this project does not install or execute it in this release.
+- [Agent-Reach documentation](https://github.com/Panniantong/Agent-Reach/blob/main/docs/README_en.md); the adapter uses the documented `channels` and `read URL` commands and never installs the program.
+- [yt-dlp CLI documentation](https://github.com/yt-dlp/yt-dlp); metadata uses documented JSON/simulation options, while media download remains disabled.

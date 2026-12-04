@@ -74,7 +74,8 @@ def _init(config_path: str) -> int:
 def _storage(config, read_only=False):
     root = resolve_data_root(config)
     sqlite_path = root / config["storage"].get("sqlite", "index.sqlite")
-    return open_storage(config["storage"]["mode"], root, sqlite_path, read_only=read_only)
+    return open_storage(config["storage"]["mode"], root, sqlite_path, read_only=read_only,
+                        max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
 
 
 def _doctor(config_path: str, as_json: bool, probe: bool = False) -> int:
@@ -83,7 +84,7 @@ def _doctor(config_path: str, as_json: bool, probe: bool = False) -> int:
         root = resolve_data_root(config)
         provider_results = {}
         configured_providers = config.get("providers", {})
-        for name in ("native_rss", "http", "rsshub", "crawl4ai", "agent_reach"):
+        for name in ("native_rss", "http", "rsshub", "crawl4ai", "agent_reach", "yt_dlp"):
             settings = configured_providers.get(name, {"enabled": False})
             if settings.get("enabled") is False:
                 provider_results[name] = {"enabled": False, "status": "disabled"}

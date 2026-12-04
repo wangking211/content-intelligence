@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from jsonschema import Draft202012Validator, FormatChecker
 
@@ -28,6 +28,12 @@ def canonicalize_url(url: str) -> str:
         raise ValueError("source URL must be an absolute HTTP(S) URL")
     if parts.username is not None or parts.password is not None:
         raise ValueError("source URL must not contain credentials")
+    sensitive = {"token", "access_token", "auth", "authorization", "api_key", "apikey", "key", "secret",
+                 "client_secret", "signature", "sig", "password", "passwd", "cookie", "session"}
+    for name, _ in parse_qsl(parts.query, keep_blank_values=True):
+        normalized = name.lower().replace("-", "_")
+        if normalized in sensitive or normalized.endswith(("_token", "_key", "_secret", "_signature")):
+            raise ValueError("source URL must not contain credential query parameters")
     host = parts.hostname.lower()
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
@@ -74,9 +80,17 @@ def validate_content_item(item: Any, asset_root: str | Path | None = None) -> li
     source_url = item.get("source", {}).get("url")
     try:
         canonicalize_url(source_url)
-    except (ValueError, AttributeError):
-        errors.append("source.url: must be an absolute HTTP(S) URL without credentials")
+    except (ValueError, AttributeError) as exc:
+        if "credential query" in str(exc):
+            errors.append("source.url: must not contain credential query parameters")
+        else:
+            errors.append("source.url: must be an absolute HTTP(S) URL without credentials")
     source = item.get("source", {})
+    if source.get("publisher_url") is not None:
+        try:
+            canonicalize_url(source["publisher_url"])
+        except (ValueError, AttributeError):
+            errors.append("source.publisher_url: must be an absolute HTTP(S) URL without credentials")
     for label, timestamp in (("fetched_at", item.get("fetched_at")), ("source.published_at", source.get("published_at"))):
         if timestamp is not None:
             try:
@@ -84,6 +98,32 @@ def validate_content_item(item: Any, asset_root: str | Path | None = None) -> li
             except (TypeError, ValueError):
                 errors.append(f"{label}: must be ISO 8601 with an explicit timezone")
     assets = item.get("assets", [])
+    previous_start = -1
+    for index, asset in enumerate(assets if isinstance(assets, list) else []):
+        if not isinstance(asset, dict):
+            continue
+        start, end = asset.get("start_ms"), asset.get("end_ms")
+        if (start is None) != (end is None):
+            errors.append(f"assets[{index}]: start_ms and end_ms must be supplied together")
+        elif isinstance(start, int) and isinstance(end, int) and not isinstance(start, bool) and not isinstance(end, bool):
+            if start < 0 or end < start:
+                errors.append(f"assets[{index}]: transcript time range is invalid")
+            if start < previous_start:
+                errors.append(f"assets[{index}].start_ms: transcript segments must be ordered")
+            previous_start = start
+        segments = asset.get("segments", [])
+        if isinstance(segments, list):
+            prior_start = -1
+            for segment_index, segment in enumerate(segments):
+                if not isinstance(segment, dict):
+                    continue
+                segment_start, segment_end = segment.get("start_ms"), segment.get("end_ms")
+                if isinstance(segment_start, int) and isinstance(segment_end, int) and not isinstance(segment_start, bool) and not isinstance(segment_end, bool):
+                    if segment_start < 0 or segment_end < segment_start:
+                        errors.append(f"assets[{index}].segments[{segment_index}]: time range is invalid")
+                    if segment_start < prior_start:
+                        errors.append(f"assets[{index}].segments[{segment_index}].start_ms: segments must be ordered")
+                    prior_start = segment_start
     root = Path(asset_root).resolve() if asset_root is not None else None
     for index, asset in enumerate(assets if isinstance(assets, list) else []):
         path = asset.get("path") if isinstance(asset, dict) else None
@@ -123,7 +163,8 @@ def require_valid_content_item(item: Any, asset_root: str | Path | None = None) 
 def content_revision_hash(item: dict[str, Any]) -> str:
     """Hash semantic fields only; transport and storage changes do not revise content."""
     source = item.get("source", {})
-    assets = [{key: asset.get(key) for key in ("type", "mime", "sha256", "rights_status", "language") if key in asset}
+    assets = [{key: asset.get(key) for key in ("type", "mime", "sha256", "rights_status", "language", "kind",
+                                                "start_ms", "end_ms", "origin_url", "model", "model_version") if key in asset}
               for asset in item.get("assets", [])]
     metadata = item.get("metadata", {})
     if not isinstance(metadata, dict):
@@ -133,9 +174,11 @@ def content_revision_hash(item: dict[str, Any]) -> str:
         "summary": item.get("summary", metadata.get("summary")),
         "content": item.get("content_hash", item.get("body_hash", item.get("content_text"))),
         "stable_metadata": {key: metadata[key] for key in
-                             ("description", "language", "duration_seconds", "channel", "author", "category")
+                             ("description", "language", "duration_seconds", "subtitle_status", "subtitle_reason",
+                              "subtitle_languages", "channel", "author", "category", "enclosure_url", "enclosure_mime", "enclosure_size_bytes")
                              if key in metadata},
         "published_at": normalize_utc_timestamp(source.get("published_at")),
+        "author": source.get("author"),
         "assets": sorted(assets, key=lambda value: json.dumps(value, sort_keys=True)),
         "rights": item.get("rights"), "status": item.get("status"),
     }

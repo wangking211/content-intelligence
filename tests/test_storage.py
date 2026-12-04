@@ -257,8 +257,8 @@ def test_hybrid_rebuilds_mirror_after_db_commit_pointer_failure(tmp_path, monkey
 
 def test_hybrid_asset_stage_failure_does_not_commit_metadata(tmp_path, monkeypatch):
     store = HybridStorage(tmp_path)
-    original = storage_module._atomic_bytes
-    monkeypatch.setattr(storage_module, "_atomic_bytes", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+    original = storage_module._atomic_copy_payload
+    monkeypatch.setattr(storage_module, "_atomic_copy_payload", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
     try:
         try:
             store.put("news", permitted_item())
@@ -268,5 +268,5 @@ def test_hybrid_asset_stage_failure_does_not_commit_metadata(tmp_path, monkeypat
             raise AssertionError("injected asset write failure must escape")
         assert store.index.db.execute("select count(*) from items").fetchone()[0] == 0
     finally:
-        monkeypatch.setattr(storage_module, "_atomic_bytes", original)
+        monkeypatch.setattr(storage_module, "_atomic_copy_payload", original)
         store.close()

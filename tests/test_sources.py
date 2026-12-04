@@ -97,6 +97,12 @@ def test_http_client_blocks_private_address_by_default(local_server):
     assert exc.value.code == "POLICY_DENIED"
 
 
+def test_http_client_rejects_credential_query_before_network():
+    with pytest.raises(CollectionError) as exc:
+        SafeHTTPClient().get("https://example.org/feed?api_key=secret")
+    assert exc.value.code == "POLICY_DENIED"
+
+
 def test_response_size_is_bounded(local_server):
     with pytest.raises(CollectionError) as exc:
         SafeHTTPClient(max_bytes=5, allow_hosts={"localhost"}).get(local_server + "/feed")

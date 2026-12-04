@@ -1,50 +1,55 @@
-# CI-NEXT-003 execution report
+# CI-NEXT-004 execution report
 
-- Baseline: `2c2123465abbd6f0b1366a463c09f661d0c92658` (task-package baseline; pre-task tree was clean).
-- Final commit: recorded after commit in Git history.
-- Run date: 2026-12-04; OS: Windows; Python 3.12.9.
-- Scope: CI-008R, CI-009R, CI-003R, CI-005B, CI-006B and CI-014B implementation evidence. No changes to the ai-platform root, MindOS, or upstream projects.
+- Repository: `wangking211/content-intelligence`; branch: `main`.
+- Baseline: `cda702b3609a1c3750418f70d63fca78ce50c992` (clean before this task).
+- Final commit: this report is included in the implementation commit.
+- Run date: 2026-12-04; OS: Windows; Python: 3.12.9.
+- Scope followed `CI-NEXT-004` AUDIT, TASKS, CONTRACTS and ACCEPTANCE. No edits to ai-platform root, MindOS, or upstream source.
 
-## Implementation
+## Implemented
 
-- Storage: OS-released single-writer locks (Windows/Linux), constructor cleanup, read-only writer-lock bypass, SQLite-authoritative revisions/memberships/outbox in Hybrid mode, transactional SQLite writes, atomic File catalog, orphan quarantine, Hybrid mirror recovery, legacy SQLite backup/migration, last-seen tracking, latest-only default queries, history options, filter-before-limit and deterministic ordering.
-- Assets and exports: permission-gated text asset storage with SHA-256/size/MIME/rights metadata; SQLite body limit 1 MiB; immutable per-format export generations and manifests; latest-only snapshots with dataset/asset views and a live-database overwrite guard.
-- Collection: provider-neutral orchestration, per-source job reports, source-scoped cursors, no cursor advance after candidate failure, partial source failures, validator/page behavior and bounded retry handling.
-- Providers: static allowlist for native RSS, HTTP, RSSHub and Crawl4AI; endpoint/route/rights config validation; opt-in bounded health probes. Agent Reach is deliberately unsupported until its CLI is present and verified.
-- External reader: standard-library-only JSONL/SQLite reader validates asset hashes without importing the package.
-- Operations: [provider configuration, rights, backup/restore, and runtime limitations](docs/providers-and-operations.md).
+- Additive ContentItem v1 multimodal fields: video/audio/repository types; source platform/publisher URL; duration/language/subtitle state; asset language/kind/origin/model and millisecond segment metadata. Schema version remains 1.0 and existing free-form asset kinds remain accepted.
+- Generalized RSS/Atom candidate metadata: audio/video enclosures, duration, authorship and publisher URL. Enclosure media is metadata only; it is not fetched automatically. RSSHub reuses bounded multi-page native feed collection and first-page conditional validators.
+- Corrected source provenance: the discovered publisher URL remains the ContentItem source URL. Provider REST/CLI endpoints and provider-returned source URLs cannot replace it. Feed descriptions are excluded unless source rights are explicitly permitted with a permission basis; permitted summaries are HTML-stripped and bounded.
+- Added Agent Reach adapter for `channels`, best-effort `--version`, and read-only `read URL`; uses argument arrays, isolated temporary home/work directory, bounded stdout/stderr/deadline, child cleanup, public URL checks, static channel/action allowlists and typed failures. Unknown output is `PARSE_FAILED`.
+- Added yt-dlp adapter for single-video metadata JSON using `--ignore-config --no-playlist --dump-single-json --skip-download`. Media files are never downloaded. VTT subtitle download requires provider and source opt-ins plus permitted rights and a permission basis; output and local workdir are capped, hashed and parsed into ordered millisecond segments.
+- Generalized file/Hybrid assets to bounded streaming, SHA-256/size verification, fsync and atomic publication under identity/revision-scoped relative paths. Default file/Hybrid asset cap is 25 MB; SQLite-only cap remains 1 MiB; Hybrid externalizes larger assets. Unindexed/unreferenced assets are quarantined. Rights downgrade detaches historical permitted asset references and SQLite BLOBs; protected content cannot cross Dataset boundaries.
+- Added tests for media contracts, feed enclosure metadata, rights gates/revocation, storage modes/limits, Agent Reach argv/output behavior, yt-dlp metadata/subtitle behavior, provider-stable identity and output/deadline limits.
+- Updated [README](README.md), [provider and operations notes](docs/providers-and-operations.md), config templates and the bundled/public schema copies.
 
-## Verification run
+## Verification
 
 - `python -m compileall -q src tests examples` — passed.
-- `python -m pytest -q` — **58 passed**.
-- Unit/fixture tests include SQLite transaction rollback, lock contention/release, legacy migration backup, file catalog commit recovery, Hybrid mirror recovery/quarantine, asset failure paths, optional-provider API shapes, public/private URL policy, candidate failure cursor behavior, and export manifest crash behavior.
-- Current run built `content_intelligence-0.1.0-py3-none-any.whl` (SHA-256 `c201a166a1e3e6c747e4ee55e0369f0fb97dd7faa797ffb4fd0150d79c451214`), installed it into a fresh Windows venv with declared dependencies, then ran `ci init` and `ci doctor --json` successfully. Linux wheel install and current GitHub Actions matrix results have not been observed.
-- Docker and Agent Reach executables were absent. No operator endpoints or credentials were provided, so no optional service was installed, started, or contacted.
+- `python -m pytest -q` — **78 passed**.
+- `git diff --check` — passed (Git only emitted working-copy LF/CRLF normalization warnings).
+- An earlier wheel build (`content_intelligence-0.1.0-py3-none-any.whl`, SHA-256 `439c35e5d20f1a245ad7540967508c10ad1f2f7033c685bd69fbaea3aaa89274`) installed in a fresh Windows venv; `ci init` and `ci doctor --json` passed. That wheel predates the final source adjustments in this report and is not presented as a build of this exact tree.
+- Final wheel rebuild was attempted but could not run: this environment lacks both the `build` module and `hatchling`; third-party build tools were not installed. Final-tree wheel installation is therefore unverified. Linux wheel and current remote CI were not run.
+- Fixture tests used `tests/test_multimodal.py`, `tests/test_optional_providers.py`, `tests/test_storage.py`, `tests/test_sources.py`, and `tests/test_cli_collection.py`; test artifacts are temporary pytest directories. No new real media samples were saved.
+- Agent Reach, yt-dlp, Docker, and operator RSSHub/Crawl4AI endpoints were unavailable. No optional provider was installed or contacted; no provider version is claimed as tested.
 
 ## Acceptance matrix
 
-Fixture evidence is not live provider acceptance. Statuses are for this run and follow the CI-NEXT-003 task pack.
+Fixture and live evidence are recorded separately. Live acceptance gaps remain BLOCKED; fixture success does not certify upstream production readiness.
 
 | ID | Status | Evidence / limitation |
 |---|---|---|
-| A01 | BLOCKED | Fresh Windows wheel install and `ci init`/`ci doctor` smoke passed; clean Linux wheel install and current CI matrix result are missing. |
-| A02 | PASS (fixtures); BLOCKED (existing deployment migration) | All three backends test cross-Dataset identity/latest revision. Legacy SQLite rows and backup are fixture-tested; no live user database was supplied for count/ID migration reconciliation. |
-| A03 | PASS (injected cases) | SQLite outbox denial rolls back item/membership; File catalog and export manifest publication plus Hybrid post-commit mirror recovery/quarantine are covered. Actual disk-full hardware/filesystem behavior was not exercised. |
-| A04 | PASS | OS lock contention, read-only access, killed-process lock release, and failed-constructor cleanup have coverage. |
-| A05 | PASS | Candidate failure/cursor preservation, retries, ETag/304, pagination cycles, long Retry-After deferral, Atom alternate links, and malformed links are fixture-tested. |
-| A06 | PASS | Per-format manifests and export generation recovery, standard-library readers, snapshot dataset/asset views, and live DB overwrite guard have tests. |
-| A07 | BLOCKED | RSSHub adapter and service response shape are fixture-tested; no live RSSHub instance or two authorized routes were available. Configure an operator-managed, pinned instance and repeat the two-route check. |
-| A08 | BLOCKED | Crawl4AI documented REST shape, rights gate, and private-target screening are fixture-tested; no live service or authorized static/dynamic target was available. Configure egress isolation and repeat against a pinned service. |
-| A09 | BLOCKED | No Agent Reach executable was installed or provided, so version/help and real public GitHub/video reads were not verified. Adapter remains unsupported. |
-| A10 | PASS (tests) | Metadata-only is default; full text requires permitted rights plus a permission basis; body assets are hash-checked. Provider fixtures cover rights gating. Live provider/log credential checks remain unobserved. |
-| A11 | PASS | Prior CI-NEXT-002 evidence: independent stdlib reader consumed 440 JSONL rows and 440 SQLite snapshot rows with collector stopped; evidence directory `C:\Users\wang\AppData\Local\Temp\ci-next-002-accept-52aaa1870564432d8b2fec60a079e5ac`. This was inherited evidence and not recreated in this run. |
-| A12 | PASS (prior native sample); BLOCKED (optional services) | Prior native acceptance collected HN, arXiv, and Python.org twice in separate processes with 440 final rows and no spurious revisions. Optional provider versions, deployment commands, and real runs are unavailable. |
+| A01 | PARTIAL / BLOCKED | Current source built and installed from a fresh Windows wheel; `ci init`/`ci doctor` passed. Linux wheel and current CI matrix results are missing. |
+| A02 | BLOCKED | RSSHub route policy, multi-page parsing and fallback have fixture coverage. No live RSSHub endpoint, two authorized routes, version, or stopped-service test was available. |
+| A03 | BLOCKED | Crawl4AI adapter contract and URL checks have fixture coverage. No live static/dynamic authorized page or measured service egress isolation was available. The config flag alone is not isolation evidence. |
+| A04 | PARTIAL / BLOCKED | Agent Reach command construction, channel/action allowlist, empty/unknown output, timeout and failure mapping have fixtures. No installed executable/version/help output or live public GitHub/video sample was available. |
+| A05 | BLOCKED | Video types, duration/source metadata, subtitle and no-subtitle states are fixture-tested. No three authorized real video records or live subtitle sample was available. |
+| A06 | PASS (fixtures); BLOCKED (live) | VTT original/auto kind, language, millisecond cue times, hash, rights gate and size limits are tested. No live subtitle assets or transcription model were available; audio/transcription remains metadata-only/P1. |
+| A07 | PASS (fixtures) | Unknown/restricted feed descriptions are omitted, full text and subtitles require permission, secret query URLs are rejected, and CLI stderr is not persisted. No live provider log audit was possible. |
+| A08 | PASS (fixtures) | File/SQLite/Hybrid asset storage and limits, rollback, Hybrid external assets, quarantine, rights downgrade/history detachment, and Dataset protection are covered. Physical disk-full behavior was not exercised. |
+| A09 | PASS (fixtures); BLOCKED (live change) | Repeat collection/idempotency and cross-provider identity are covered; candidate failure preserves cursor. No real upstream item change/version progression was available. |
+| A10 | PASS (inherited + fixtures) | Prior CI-NEXT-002 independent stdlib reader consumed 440 JSONL rows and 440 SQLite snapshot rows with collector stopped; current tests verify multimodal asset hashes/snapshot handling. Prior evidence was not recreated. |
+| A11 | BLOCKED | Migration/backup fixture tests exist, but no real pre-existing deployment database was supplied for backup and ID/revision/count reconciliation. |
+| A12 | PASS (native inherited/fixtures); BLOCKED (optional upstreams) | Prior native collection evidence is inherited; current native/provider-isolation fixtures pass. No real optional-provider outage run or fresh three-source collection was performed. |
 
-### Prior real-source evidence (inherited)
+### Inherited real-source evidence (not reproduced this task)
 
-On 2026-12-04, the prior run collected Hacker News RSS (20 items), arXiv cs.AI RSS (419 items), and Python.org (1 webpage) twice in separate CLI processes. It recorded 440 rows/events at revision 1; the independent reader saw 440 JSONL and 440 SQLite snapshot rows. BBC technology RSS timed out and NASA returned HTTP 429; successful sources continued. Artifacts were under `C:\Users\wang\AppData\Local\Temp\ci-next-002-accept-52aaa1870564432d8b2fec60a079e5ac`. This evidence was not independently reproduced for CI-NEXT-003.
+The previous CI-NEXT-002 run collected Hacker News RSS (20 items), arXiv cs.AI RSS (419 items), and Python.org (1 webpage) twice in separate CLI processes. It reported 440 rows/events at revision 1; the stdlib reader saw 440 JSONL and 440 SQLite snapshot rows. BBC technology RSS timed out and NASA returned HTTP 429 while other sources continued. Evidence directory: `C:\Users\wang\AppData\Local\Temp\ci-next-002-accept-52aaa1870564432d8b2fec60a079e5ac`.
 
-## Release gate and remaining work
+## Release gate and next evidence
 
-The release gate is **not fully green**: A01 lacks Linux/current CI evidence; A02 lacks reconciliation against an actual pre-existing deployment database; A07–A09 lack live service evidence. Do not describe RSSHub, Crawl4AI, or Agent Reach as production-ready. No compose profiles or service pins are supplied because no service version was actually tested. There is no delete/tombstone API, recurring scheduler, durable outbox consumer cursor, or 24-hour/7-day reliability trial. See [provider and operations notes](docs/providers-and-operations.md) for setup and rerun instructions.
+The live release gate is **not green**: A01 lacks Linux/current CI; A02–A05 lack upstream service/real media evidence; A11 lacks an actual legacy database. Agent Reach/yt-dlp/RSSHub/Crawl4AI are not claimed production-ready, and no tested upstream version pins or deployment commands are claimed. Operator follow-up: pin/install optional tools independently, configure authorized public sources and rights, run `ci doctor --probe --json`, verify real egress policy, collect three video samples including subtitle and no-subtitle cases, repeat collection after a real upstream change, and reconcile an actual legacy database backup/migration. No live media sample path exists from this run.

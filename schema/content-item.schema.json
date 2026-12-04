@@ -52,6 +52,9 @@
         "provider": {
           "type": "string"
         },
+        "platform": {
+          "type": ["string", "null"]
+        },
         "url": {
           "type": "string",
           "format": "uri"
@@ -74,6 +77,10 @@
             "null"
           ],
           "format": "date-time"
+        },
+        "publisher_url": {
+          "type": ["string", "null"],
+          "format": "uri"
         }
       }
     },
@@ -96,6 +103,9 @@
         },
         "notes": {
           "type": "string"
+        },
+        "permission_basis": {
+          "type": ["string", "null"]
         }
       }
     },
@@ -113,7 +123,8 @@
         ],
         "properties": {
           "type": {
-            "type": "string"
+            "type": "string",
+            "description": "Asset kind; standard multimodal values include subtitle, transcript, thumbnail, audio, video, and text."
           },
           "path": {
             "type": "string",
@@ -136,12 +147,64 @@
               "permitted",
               "restricted"
             ]
+          },
+          "language": {
+            "type": ["string", "null"],
+            "pattern": "^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$"
+          },
+          "kind": {
+            "enum": ["original", "auto", "transcribed"]
+          },
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "timebase": {
+            "const": "milliseconds"
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["start_ms", "end_ms", "text"],
+              "properties": {
+                "start_ms": {"type": "integer", "minimum": 0},
+                "end_ms": {"type": "integer", "minimum": 0},
+                "text": {"type": "string"}
+              }
+            }
+          },
+          "origin_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "model": {
+            "type": "string"
+          },
+          "model_version": {
+            "type": "string"
+          },
+          "permission_basis": {
+            "type": "string"
           }
         }
       }
     },
     "metadata": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "duration_seconds": {"type": ["number", "null"], "minimum": 0},
+        "language": {"type": ["string", "null"], "pattern": "^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$"},
+        "subtitle_status": {"enum": ["available", "unavailable", "not_checked"]},
+        "subtitle_reason": {"type": ["string", "null"]},
+        "enclosure_url": {"type": "string", "format": "uri"},
+        "enclosure_mime": {"type": "string"},
+        "enclosure_size_bytes": {"type": ["integer", "null"], "minimum": 0}
+      }
     },
     "tags": {
       "type": "array",

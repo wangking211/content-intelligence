@@ -41,6 +41,12 @@ class Candidate:
     published_at: str | None = None
     summary: str | None = None
     source_url: str | None = None
+    feed_url: str | None = None
+    author: str | None = None
+    platform: str | None = None
+    item_type: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    assets: list[dict[str, Any]] = field(default_factory=list)
 
 
 class CollectionError(RuntimeError):
@@ -62,6 +68,10 @@ class SafeHTTPClient:
         parts = urlsplit(url)
         if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
             raise CollectionError("POLICY_DENIED", "only credential-free HTTP(S) URLs are allowed")
+        try:
+            canonicalize_url(url)
+        except ValueError as exc:
+            raise CollectionError("POLICY_DENIED", "credential query parameters are not allowed in URLs") from exc
         try:
             port = parts.port or (443 if parts.scheme == "https" else 80)
             addresses = {entry[4][0] for entry in socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)}
@@ -190,6 +200,7 @@ class NativeRSSProvider:
         candidates: list[Candidate] = []
         next_url = url
         latest = None
+        first_headers = None
         seen_pages: set[str] = set()
         page_limit = max(1, min(max_pages, 10))
         pagination_pending = False
@@ -201,6 +212,8 @@ class NativeRSSProvider:
                 break
             seen_pages.add(next_url)
             latest = self.client.get(next_url, headers)
+            if first_headers is None:
+                first_headers = latest.headers
             if latest.status == "not_modified":
                 return [], checkpoint or {}, latest
             if latest.status != "ok":
@@ -216,8 +229,8 @@ class NativeRSSProvider:
             latest.error_code = "PAGINATION_LIMIT"
             latest.message = "feed pagination reached the configured page limit"
         assert latest is not None
-        new_cursor = {"etag": latest.headers.get("etag", ""),
-                      "last_modified": latest.headers.get("last-modified", "")}
+        new_cursor = {"etag": (first_headers or {}).get("etag", ""),
+                      "last_modified": (first_headers or {}).get("last-modified", "")}
         return candidates, new_cursor, latest
 
     def fetch(self, candidate: Candidate, policy: dict[str, Any] | None = None) -> FetchResult:
@@ -275,6 +288,7 @@ def _parse_feed(data: bytes, base_url: str) -> tuple[list[Candidate], str | None
     for node in nodes:
         values: dict[str, str] = {}
         link = None
+        enclosures: list[dict[str, Any]] = []
         for child in node:
             name = local(child.tag)
             value = " ".join("".join(child.itertext()).split())
@@ -283,6 +297,14 @@ def _parse_feed(data: bytes, base_url: str) -> tuple[list[Candidate], str | None
                 candidate_link = child.attrib.get("href") or value
                 if candidate_link and relation in {"alternate", ""} and link is None:
                     link = candidate_link
+                elif candidate_link and relation == "enclosure":
+                    enclosures.append({"url": urljoin(base_url, candidate_link),
+                                       "mime": child.attrib.get("type", "application/octet-stream"),
+                                       "length": child.attrib.get("length")})
+            elif name == "enclosure" and child.attrib.get("url"):
+                enclosures.append({"url": urljoin(base_url, child.attrib["url"]),
+                                   "mime": child.attrib.get("type", "application/octet-stream"),
+                                   "length": child.attrib.get("length")})
             elif name not in values and value:
                 values[name] = value
         guid_url = values.get("guid", "")
@@ -295,9 +317,45 @@ def _parse_feed(data: bytes, base_url: str) -> tuple[list[Candidate], str | None
         item_url = urljoin(base_url, candidate_url)
         raw_date = values.get("pubdate") or values.get("published") or values.get("updated")
         published = _parse_external_date(raw_date)
-        candidates.append(Candidate(item_url, values.get("title", ""), values.get("guid") or values.get("id"),
-                                    published, values.get("description") or values.get("summary"), base_url))
+        enclosure = enclosures[0] if enclosures else None
+        if enclosure:
+            try:
+                enclosure["url"] = canonicalize_url(enclosure["url"])
+            except ValueError:
+                enclosure = None
+        media_type = (enclosure or {}).get("mime", "").lower()
+        inferred_type = "audio" if media_type.startswith("audio/") else "video" if media_type.startswith("video/") else None
+        metadata = {}
+        if enclosure:
+            metadata.update(enclosure_url=enclosure["url"], enclosure_mime=enclosure["mime"])
+            try:
+                metadata["enclosure_size_bytes"] = max(0, int(enclosure["length"])) if enclosure.get("length") else None
+            except (TypeError, ValueError):
+                metadata["enclosure_size_bytes"] = None
+        if values.get("duration"):
+            metadata["duration_seconds"] = _parse_duration(values["duration"])
+        candidates.append(Candidate(url=item_url, title=values.get("title", ""),
+                                    external_id=values.get("guid") or values.get("id"),
+                                    published_at=published, summary=values.get("description") or values.get("summary"),
+                                    source_url=item_url, feed_url=base_url,
+                                    author=values.get("author") or values.get("creator"),
+                                    platform=(urlsplit(item_url).hostname or "").lower().removeprefix("www."),
+                                    item_type=inferred_type, metadata=metadata))
     return candidates, next_link
+
+
+def _parse_duration(value: str) -> float | None:
+    try:
+        if ":" in value:
+            parts = [float(part) for part in value.split(":")]
+            seconds = 0.0
+            for part in parts:
+                seconds = seconds * 60 + part
+            return seconds if seconds >= 0 else None
+        seconds = float(value)
+        return seconds if seconds >= 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 class _TextExtractor(HTMLParser):

@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from content_intelligence.config import ConfigError, resolve_data_root
-from content_intelligence.content_item import validate_content_item
+from content_intelligence.content_item import normalize_utc_timestamp, validate_content_item
 from content_intelligence.optional_providers import ProviderRegistry
 from content_intelligence.sources import Candidate, CollectionError
 from content_intelligence.storage import StorageError, open_storage
@@ -29,7 +29,8 @@ def collect_dataset(config: dict[str, Any], dataset_id: str) -> tuple[dict[str, 
     stats_code = 0
     root = resolve_data_root(config)
     store = open_storage(config["storage"]["mode"], root,
-                         root / config["storage"].get("sqlite", "index.sqlite"))
+                         root / config["storage"].get("sqlite", "index.sqlite"),
+                         max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
     try:
         for source in dataset.get("sources", []):
             provider_name = source["provider"]
@@ -51,6 +52,10 @@ def collect_dataset(config: dict[str, Any], dataset_id: str) -> tuple[dict[str, 
                 for candidate in candidates:
                     try:
                         stored = _store_candidate(store, dataset_id, source, provider, candidate, policy, job)
+                    except CollectionError as exc:
+                        job["failed"] += 1
+                        job["error_codes"].append(exc.code)
+                        stored = False
                     except (StorageError, OSError, sqlite3.Error):
                         job["failed"] += 1
                         job["error_codes"].append("STORAGE_FAILED")
@@ -81,53 +86,95 @@ def collect_dataset(config: dict[str, Any], dataset_id: str) -> tuple[dict[str, 
 
 def _store_candidate(store, dataset_id: str, source: dict[str, Any], provider: Any,
                      candidate: Candidate, policy: dict[str, Any], job: dict[str, Any]) -> bool:
-    source_url = candidate.url
-    metadata = {"feed_url": candidate.source_url} if candidate.source_url else {}
+    source_url = candidate.source_url or candidate.url
+    metadata = dict(candidate.metadata)
+    if candidate.feed_url:
+        metadata["feed_url"] = candidate.feed_url
     if source.get("provider") == "rsshub":
-        metadata["publisher_url"] = source.get("url")
         metadata["rsshub_route"] = source.get("route")
-    summary = candidate.summary
+    rights_status = source.get("rights_status", "unknown")
+    permission_basis = source.get("permission_basis")
+    permitted = (rights_status == "permitted" and bool(permission_basis)
+                 and policy.get("allow_fulltext_when_permitted", True) is True)
+    summary = candidate.summary if permitted else None
     content_text = None
     if summary:
-        metadata["summary"] = summary
+        from content_intelligence.sources import extract_html
+        _, plain_summary = extract_html(summary.encode("utf-8"))
+        if plain_summary:
+            metadata["summary"] = plain_summary[:1000]
     item_status = "metadata_only"
     published_at = candidate.published_at
     if provider.capabilities.get("fetch_item", False):
         effective_policy = dict(policy)
-        if source.get("rights_status") == "permitted" and source.get("permission_basis"):
+        if permitted:
             effective_policy["content_mode"] = "permitted_fulltext"
             effective_policy["permission_basis"] = source["permission_basis"]
         else:
             effective_policy["content_mode"] = "metadata_only"
             effective_policy.pop("permission_basis", None)
+        effective_policy["include_subtitles"] = source.get("include_subtitles") is True
+        effective_policy["subtitle_languages"] = source.get("subtitle_languages")
         result, extracted = provider.fetch(candidate, effective_policy)
         if result.status != "ok":
             job["failed"] += 1
             job["error_codes"].append(result.error_code or "UNAVAILABLE")
             return False
-        source_url = result.url
+        # The discovered publisher URL is authoritative; never promote a provider endpoint or
+        # provider-returned redirect URL into the public source identity.
+        source_url = candidate.source_url or candidate.url
         content_text = extracted.get("content")
-        metadata["summary"] = summary or ""
+        if extracted.get("metadata"):
+            metadata.update(extracted["metadata"])
+        if extracted.get("provider_provenance"):
+            metadata["provider_provenance"] = extracted["provider_provenance"]
         if extracted.get("title"):
             candidate.title = extracted["title"]
+        if extracted.get("external_id"):
+            candidate.external_id = str(extracted["external_id"])
+        if extracted.get("author"):
+            candidate.author = str(extracted["author"])
+        elif extracted.get("metadata", {}).get("uploader"):
+            candidate.author = str(extracted["metadata"]["uploader"])
+        if extracted.get("published_at"):
+            try:
+                published_at = normalize_utc_timestamp(extracted["published_at"])
+            except (TypeError, ValueError):
+                job["failed"] += 1
+                job["error_codes"].append("PARSE_FAILED")
+                return False
         item_status = extracted["status"]
-    item = {"schema_version": "1.0", "id": "pending", "revision": 1, "type": "article",
+    item_type = extracted.get("type") if provider.capabilities.get("fetch_item", False) else None
+    item_type = item_type or candidate.item_type or source.get("item_type")
+    if not item_type:
+        item_type = {"rss": "article", "atom": "article", "feed": "article",
+                     "webpage": "webpage", "video": "video", "audio": "audio",
+                     "repository": "repository"}.get(source["type"], "article")
+    item = {"schema_version": "1.0", "id": "pending", "revision": 1, "type": item_type,
             "title": candidate.title or source.get("title") or source["id"],
-            "source": {"provider": source["provider"], "platform": source.get("platform") or urlsplit(source_url).hostname,
+            "source": {"provider": source["provider"], "platform": candidate.platform or source.get("platform") or urlsplit(source_url).hostname,
                        "external_id": candidate.external_id, "url": source_url,
-                       "published_at": published_at, "author": None},
+                       "published_at": published_at, "author": candidate.author,
+                       "publisher_url": source_url},
             "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
             "rights": {"status": source.get("rights_status", "unknown"), "notes": source.get("rights_notes", ""),
                        **({"permission_basis": source["permission_basis"]} if source.get("permission_basis") else {})},
-            "assets": [], "metadata": metadata, "tags": [], "status": item_status}
+            "assets": list(candidate.assets), "metadata": metadata, "tags": [], "status": item_status}
     if content_text is not None:
         item["content_text"] = content_text
+    asset_payloads = {}
+    if provider.capabilities.get("fetch_item", False):
+        for asset in extracted.get("assets", []):
+            descriptor = {key: value for key, value in asset.items() if key != "content"}
+            item["assets"].append(descriptor)
+            if asset.get("content") is not None:
+                asset_payloads[descriptor["path"]] = asset["content"]
     errors = validate_content_item(item)
     if errors:
         job["failed"] += 1
         job["error_codes"].append("INVALID_CONTENT_ITEM")
         return False
-    outcome = store.put(dataset_id, item)
+    outcome = store.put(dataset_id, item, asset_payloads) if asset_payloads else store.put(dataset_id, item)
     job[outcome] += 1
     return True
 
