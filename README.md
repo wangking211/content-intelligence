@@ -1,6 +1,6 @@
 # Content Intelligence
 
-Standalone multimodal content collection and sharing toolkit. CI-001 provides package metadata and the `ci init` / `ci doctor` commands. CI-002 validates ContentItem v1 metadata, UTC timestamps, rights states, and optional asset hashes. Collectors and persistence remain planned by `TASKS.md` and are not represented as complete.
+Standalone multimodal content collection and sharing toolkit. CI-001 provides `ci init` / `ci doctor`; CI-002 validates ContentItem v1 and semantic revisions; CI-003 validates offline Dataset/Source configuration; CI-008 adds file, SQLite, and hybrid persistence APIs.
 
 ## Quick start
 
@@ -14,17 +14,14 @@ ci init --config config.yaml
 ci doctor --config config.yaml --json
 ```
 
-`ci init` never overwrites an existing file. Relative storage paths resolve from the config file directory. The starter config uses local storage paths; do not commit collected data or credentials.
+`ci init` uses a packaged template, creates the file exclusively, and never overwrites an existing file. The starter config contains no source URLs and does not initiate network access.
 
-## ContentItem validation
+## Content and storage APIs
 
-```python
-from content_intelligence.content_item import validate_content_item
-errors = validate_content_item(item, asset_root="./data/assets")
-```
+`content_intelligence.content_item.validate_content_item(item, asset_root=...)` validates the v1 schema, HTTP(S) source URI, timezone-aware timestamps, safe POSIX asset paths, and (when a root is given) file containment, SHA-256, and size. `content_revision_hash` excludes fetch time, revision and provider. `content_identity` uses platform plus external ID when present, otherwise a conservatively canonicalized URL.
 
-Pass `asset_root` to verify relative asset paths, SHA-256, and size. Omitting it validates metadata only. Unknown rights remain `unknown`; video metadata can be valid without a subtitle asset.
+`content_intelligence.storage.open_storage(mode, root, sqlite_path)` opens `file`, `sqlite`, or `hybrid` storage. Each backend supports `put`, `get`, `query`, `checkpoint`, and `export`; a second writer is refused. The APIs are implemented and fixture-tested, but are not wired to source collection or the CLI yet.
 
 ## Scope
 
-See `TASKS.md` for the staged roadmap and `ACCEPTANCE.md` for real-data acceptance requirements. No source collection or persistence backends are implemented yet.
+See `TASKS.md`, `ACCEPTANCE.md`, and `REPORT.md`. Native RSS/HTTP providers, command-line collection, external read examples, recovery fault injection, and real-source acceptance remain outstanding.
