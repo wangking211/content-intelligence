@@ -1,6 +1,6 @@
 # Content Intelligence
 
-Standalone multimodal content collection and sharing toolkit. Current scope includes `ci init` / `ci doctor`, ContentItem v1 validation, Dataset/Source config validation, file/SQLite/Hybrid storage, native RSS/Atom and bounded HTTP collection, and read-only exports/snapshots.
+Standalone multimodal content collection and sharing toolkit. Current scope includes `ci init` / `ci doctor`, ContentItem v1 validation, Dataset/Source config validation, File/SQLite/Hybrid storage with recovery behavior, native RSS/Atom and bounded HTTP collection, opt-in RSSHub/Crawl4AI adapters, and read-only exports/snapshots. Agent Reach is recognized but remains unsupported until a verified adapter is delivered.
 
 ## Quick start
 
@@ -26,10 +26,10 @@ Native providers support RSS 2.0, Atom, and HTTP(S) webpages. Private, loopback,
 
 ## Content and storage APIs
 
-`content_intelligence.content_item.validate_content_item(item, asset_root=...)` validates schema, timestamp/URL rules, safe asset paths, and optional asset hashes/sizes. Semantic hashes omit fetch time, provider, revision, and storage path. `content_intelligence.storage.open_storage(mode, root, sqlite_path)` supports `file`, `sqlite`, and `hybrid`; a second writer is refused.
+`content_intelligence.content_item.validate_content_item(item, asset_root=...)` validates schema, timestamp/URL rules, safe asset paths, and optional asset hashes/sizes. Semantic hashes omit fetch time, provider, revision, and storage path. `content_intelligence.storage.open_storage(mode, root, sqlite_path)` supports `file`, `sqlite`, and `hybrid`; one writer is enforced with process-released OS locks. SQLite is authoritative for Hybrid revisions and memberships. Reads default to latest committed items; history is explicit.
 
-Exports include a JSON manifest with generation, record count, and SHA-256. `examples/read_exports.py` reads JSONL or SQLite snapshots using only Python's standard library and emits source links; it does not import this package.
+Exports publish immutable format-specific generations and a manifest pointer. Permitted full text is stored as a separately hashed content asset; it is never hidden in the summary. `examples/read_exports.py` reads JSONL or SQLite snapshots using only Python's standard library and emits source links; it does not import this package.
 
 ## Scope
 
-See `TASKS.md`, `ACCEPTANCE.md`, and `REPORT.md`. Durable crash recovery/fault injection, delete tombstones, a recurring scheduler, full cross-platform CI results, and real sustained reliability evaluation remain outstanding. Real acceptance evidence and limitations are recorded in `REPORT.md`.
+Optional provider configuration, backup/restore notes, and live-verification limits are in [`docs/providers-and-operations.md`](docs/providers-and-operations.md). See `TASKS.md`, `ACCEPTANCE.md`, and `REPORT.md` for implementation and acceptance status. Live optional-service acceptance, Linux/current remote CI evidence, migration against a supplied live database, tombstones, recurring scheduling, and sustained reliability evaluation remain outstanding.

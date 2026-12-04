@@ -5,6 +5,8 @@ import email.utils
 import html
 import http.client
 import ipaddress
+import json
+import os
 import re
 import socket
 import ssl
@@ -56,6 +58,21 @@ class SafeHTTPClient:
         self.allow_hosts = {host.lower() for host in (allow_hosts or set())}
         self.max_redirects = max_redirects
 
+    def validate_public_url(self, url: str) -> None:
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
+            raise CollectionError("POLICY_DENIED", "only credential-free HTTP(S) URLs are allowed")
+        try:
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+            addresses = {entry[4][0] for entry in socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)}
+        except (OSError, ValueError) as exc:
+            raise CollectionError("UNAVAILABLE", "host could not be resolved") from exc
+        if not addresses:
+            raise CollectionError("UNAVAILABLE", "host resolved to no addresses")
+        for address in addresses:
+            if parts.hostname.lower() not in self.allow_hosts and not ipaddress.ip_address(address.split("%", 1)[0]).is_global:
+                raise CollectionError("POLICY_DENIED", "private, loopback, or non-public address denied")
+
     def get(self, url: str, headers: dict[str, str] | None = None) -> FetchResult:
         current = url
         for redirect_count in range(self.max_redirects + 1):
@@ -63,6 +80,8 @@ class SafeHTTPClient:
             retries = 0
             while (result.error_code == "RATE_LIMITED" or (result.status_code or 0) >= 500) and retries < 2:
                 delay = _retry_delay(result.headers.get("retry-after"), retries)
+                if delay is None:
+                    break
                 time.sleep(delay)
                 result = self._get_once(current, headers or {})
                 retries += 1
@@ -76,11 +95,19 @@ class SafeHTTPClient:
             current = urljoin(current, location)
         raise CollectionError("REDIRECT_LIMIT", "too many redirects")
 
-    def _get_once(self, url: str, headers: dict[str, str]) -> FetchResult:
+    def post_json(self, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None) -> FetchResult:
+        request_headers = {"Content-Type": "application/json", **(headers or {})}
+        result = self._get_once(url, request_headers, method="POST",
+                                body=json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+        if result.status_code in {301, 302, 303, 307, 308}:
+            raise CollectionError("REDIRECT_POLICY", "REST provider redirects are disabled")
+        return result
+
+    def _get_once(self, url: str, headers: dict[str, str], method: str = "GET", body: bytes | None = None) -> FetchResult:
+        conn = None
         try:
+            self.validate_public_url(url)
             parts = urlsplit(url)
-            if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
-                raise CollectionError("POLICY_DENIED", "only credential-free HTTP(S) URLs are allowed")
             port = parts.port or (443 if parts.scheme == "https" else 80)
             host = parts.hostname.lower()
             addresses = sorted({item[4][0] for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)})
@@ -94,21 +121,18 @@ class SafeHTTPClient:
             path = parts.path or "/"
             if parts.query:
                 path += "?" + parts.query
-            conn: http.client.HTTPConnection
             if parts.scheme == "https":
                 conn = _PinnedHTTPSConnection(host, target_ip, port, self.timeout)
             else:
                 conn = _PinnedHTTPConnection(host, target_ip, port, self.timeout)
             req_headers = {"User-Agent": "ContentIntelligence/0.1 (+native collection)", "Accept": "application/rss+xml, application/atom+xml, text/html, */*", **headers}
-            conn.request("GET", path, headers=req_headers)
+            conn.request(method, path, body=body, headers=req_headers)
             response = conn.getresponse()
             response_headers = {key.lower(): value for key, value in response.getheaders()}
             if int(response_headers.get("content-length", "0") or 0) > self.max_bytes:
-                conn.close()
                 raise CollectionError("RESPONSE_TOO_LARGE", "response exceeds configured byte limit")
             body = response.read(self.max_bytes + 1)
             status = response.status
-            conn.close()
             if len(body) > self.max_bytes:
                 raise CollectionError("RESPONSE_TOO_LARGE", "response exceeds configured byte limit")
             return FetchResult("not_modified" if status == 304 else "ok" if 200 <= status < 300 else "http_error",
@@ -119,6 +143,9 @@ class SafeHTTPClient:
             raise
         except (OSError, TimeoutError, ssl.SSLError, http.client.HTTPException, ValueError) as exc:
             raise CollectionError("TIMEOUT" if isinstance(exc, TimeoutError) else "UNAVAILABLE", str(exc)) from exc
+        finally:
+            if conn is not None:
+                conn.close()
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -145,6 +172,7 @@ class NativeRSSProvider:
         self.client = client or SafeHTTPClient()
         self.name = "native_rss"
         self.version = "0.1"
+        self.capabilities = {"source_types": ["rss", "atom", "feed"], "fetch_item": False}
 
     def health(self) -> dict[str, Any]:
         return {"provider": self.name, "version": self.version, "available": True,
@@ -162,7 +190,16 @@ class NativeRSSProvider:
         candidates: list[Candidate] = []
         next_url = url
         latest = None
-        for _ in range(max(1, min(max_pages, 10))):
+        seen_pages: set[str] = set()
+        page_limit = max(1, min(max_pages, 10))
+        pagination_pending = False
+        for page_number in range(page_limit):
+            if next_url in seen_pages:
+                if latest:
+                    latest.error_code = "PAGINATION_CYCLE"
+                    latest.message = "feed pagination repeated a URL"
+                break
+            seen_pages.add(next_url)
             latest = self.client.get(next_url, headers)
             if latest.status == "not_modified":
                 return [], checkpoint or {}, latest
@@ -174,6 +211,10 @@ class NativeRSSProvider:
                 break
             next_url = next_link
             headers = {}
+            pagination_pending = page_number == page_limit - 1
+        if pagination_pending and latest:
+            latest.error_code = "PAGINATION_LIMIT"
+            latest.message = "feed pagination reached the configured page limit"
         assert latest is not None
         new_cursor = {"etag": latest.headers.get("etag", ""),
                       "last_modified": latest.headers.get("last-modified", "")}
@@ -188,6 +229,7 @@ class HTTPProvider:
         self.client = client or SafeHTTPClient()
         self.name = "http"
         self.version = "0.1"
+        self.capabilities = {"source_types": ["webpage", "video"], "fetch_item": True}
 
     def health(self) -> dict[str, Any]:
         return {"provider": self.name, "version": self.version, "available": True,
@@ -237,12 +279,20 @@ def _parse_feed(data: bytes, base_url: str) -> tuple[list[Candidate], str | None
             name = local(child.tag)
             value = " ".join("".join(child.itertext()).split())
             if name == "link":
-                link = child.attrib.get("href") or value or link
+                relation = child.attrib.get("rel", "alternate")
+                candidate_link = child.attrib.get("href") or value
+                if candidate_link and relation in {"alternate", ""} and link is None:
+                    link = candidate_link
             elif name not in values and value:
                 values[name] = value
-        item_url = urljoin(base_url, link or values.get("guid", ""))
-        if not item_url:
+        guid_url = values.get("guid", "")
+        if not link and urlsplit(guid_url).scheme not in {"http", "https"}:
             continue
+        candidate_url = link or guid_url
+        parsed_candidate = urlsplit(urljoin(base_url, candidate_url))
+        if parsed_candidate.scheme not in {"http", "https"} or not parsed_candidate.hostname:
+            continue
+        item_url = urljoin(base_url, candidate_url)
         raw_date = values.get("pubdate") or values.get("published") or values.get("updated")
         published = _parse_external_date(raw_date)
         candidates.append(Candidate(item_url, values.get("title", ""), values.get("guid") or values.get("id"),
@@ -311,14 +361,16 @@ def _status_error(status: int) -> str:
     return "RATE_LIMITED" if status == 429 else "AUTH_REQUIRED" if status in {401, 403} else "UNAVAILABLE"
 
 
-def _retry_delay(value: str | None, attempt: int) -> float:
+def _retry_delay(value: str | None, attempt: int) -> float | None:
     if value:
         try:
-            return min(3.0, max(0.0, float(value)))
+            delay = max(0.0, float(value))
+            return delay if delay <= 3 else None
         except ValueError:
             try:
                 when = email.utils.parsedate_to_datetime(value)
-                return min(3.0, max(0.0, (when - datetime.now(when.tzinfo)).total_seconds()))
+                delay = max(0.0, (when - datetime.now(when.tzinfo)).total_seconds())
+                return delay if delay <= 3 else None
             except (TypeError, ValueError, OverflowError):
                 pass
     return min(2 ** attempt, 3.0)

@@ -17,9 +17,10 @@ from urllib.parse import urlsplit
 
 from content_intelligence import __version__
 from content_intelligence.config import ConfigError, load_config, resolve_data_root
-from content_intelligence.content_item import content_identity, validate_content_item
-from content_intelligence.sources import Candidate, CollectionError, HTTPProvider, NativeRSSProvider, SafeHTTPClient
-from content_intelligence.storage import open_storage
+from content_intelligence.collection import collect_dataset
+from content_intelligence.optional_providers import ProviderRegistry
+from content_intelligence.sources import CollectionError
+from content_intelligence.storage import StorageError, open_storage
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -31,6 +32,7 @@ def _parser() -> argparse.ArgumentParser:
     doctor = sub.add_parser("doctor", help="validate config and inspect local readiness")
     doctor.add_argument("--config", default="config.yaml")
     doctor.add_argument("--json", action="store_true")
+    doctor.add_argument("--probe", action="store_true", help="probe enabled optional provider endpoints")
     collect = sub.add_parser("collect", help="collect one dataset once")
     collect.add_argument("--config", default="config.yaml")
     collect.add_argument("--dataset", required=True)
@@ -44,11 +46,14 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--type")
             command.add_argument("--limit", type=int, default=20)
             command.add_argument("--json", action="store_true")
+            command.add_argument("--history", action="store_true")
         elif name == "export":
             command.add_argument("--format", choices=("jsonl", "markdown"), required=True)
+            command.add_argument("--history", action="store_true")
     snapshot = sub.add_parser("snapshot")
     snapshot.add_argument("--config", default="config.yaml")
     snapshot.add_argument("--output", required=True)
+    snapshot.add_argument("--history", action="store_true")
     return parser
 
 
@@ -66,21 +71,38 @@ def _init(config_path: str) -> int:
     return 0
 
 
-def _storage(config):
+def _storage(config, read_only=False):
     root = resolve_data_root(config)
     sqlite_path = root / config["storage"].get("sqlite", "index.sqlite")
-    return open_storage(config["storage"]["mode"], root, sqlite_path)
+    return open_storage(config["storage"]["mode"], root, sqlite_path, read_only=read_only)
 
 
-def _doctor(config_path: str, as_json: bool) -> int:
+def _doctor(config_path: str, as_json: bool, probe: bool = False) -> int:
     try:
         config = load_config(config_path)
         root = resolve_data_root(config)
+        provider_results = {}
+        configured_providers = config.get("providers", {})
+        for name in ("native_rss", "http", "rsshub", "crawl4ai", "agent_reach"):
+            settings = configured_providers.get(name, {"enabled": False})
+            if settings.get("enabled") is False:
+                provider_results[name] = {"enabled": False, "status": "disabled"}
+                continue
+            if not probe:
+                provider_results[name] = {"enabled": True, "status": "not_probed"}
+                continue
+            try:
+                provider = ProviderRegistry(configured_providers, config.get("policy", {})).create(name)
+                health = provider.health()
+                provider_results[name] = {"enabled": True, "status": "available" if health.get("available") else "unavailable", "details": health}
+            except CollectionError as exc:
+                provider_results[name] = {"enabled": True, "status": "unsupported" if exc.code == "UNSUPPORTED" else "unavailable", "error_code": exc.code}
+            except Exception:
+                provider_results[name] = {"enabled": True, "status": "unavailable", "error_code": "UNAVAILABLE"}
         result = {"ok": True, "config": str(Path(config_path).expanduser().resolve()),
                   "storage_mode": config["storage"]["mode"], "data_root": str(root),
                   "datasets": len(config["datasets"]),
-                  "providers": {name: {"enabled": settings.get("enabled", False), "status": "not_probed"}
-                                for name, settings in config.get("providers", {}).items()}}
+                  "providers": provider_results}
         if as_json:
             print(json.dumps(result, ensure_ascii=False))
         else:
@@ -92,163 +114,110 @@ def _doctor(config_path: str, as_json: bool) -> int:
         return 2
 
 
-def _collect(config, dataset_id: str) -> tuple[dict, int]:
-    dataset = next((d for d in config["datasets"] if d["id"] == dataset_id), None)
-    if dataset is None:
-        raise ConfigError(f"unknown dataset: {dataset_id}")
-    job = {"job_id": str(uuid.uuid4()), "dataset": dataset_id, "discovered": 0,
-           "inserted": 0, "updated": 0, "unchanged": 0, "skipped": 0, "failed": 0,
-           "error_codes": []}
-    policy = config.get("policy", {})
-    stats_code = 0
-    store = _storage(config)
-    try:
-        for source in dataset.get("sources", []):
-            provider_name = source["provider"]
-            provider_cfg = config.get("providers", {}).get(provider_name, {"enabled": True})
-            if source.get("enabled", True) is False or provider_cfg.get("enabled", False) is False:
-                job["skipped"] += 1
-                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "SKIPPED_DISABLED"})
-                continue
-            if provider_name not in {"native_rss", "http"}:
-                job["skipped"] += 1
-                job["error_codes"].append("UNSUPPORTED")
-                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "UNSUPPORTED", "error_code": "UNSUPPORTED"})
-                stats_code = 1
-                continue
-            timeout = policy.get("timeout_seconds", 30)
-            allowed = set(provider_cfg.get("allow_hosts", [])) | set(source.get("allow_hosts", []))
-            client = SafeHTTPClient(timeout, policy.get("max_response_bytes", 10_485_760), allowed)
-            provider = NativeRSSProvider(client) if provider_name == "native_rss" else HTTPProvider(client)
-            try:
-                checkpoint_key = f"{dataset_id}--{source['id']}"
-                checkpoint_text = store.get_checkpoint(checkpoint_key)
-                checkpoint = json.loads(checkpoint_text) if checkpoint_text else None
-                candidates, cursor, feed_result = provider.discover(source, checkpoint)
-                job["discovered"] += len(candidates)
-                for candidate in candidates:
-                    if not _store_candidate(store, dataset_id, source, provider, candidate, policy, job):
-                        stats_code = 1
-                if cursor:
-                    store.checkpoint(checkpoint_key, json.dumps(cursor, sort_keys=True))
-                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "ok",
-                    "http_status": feed_result.status_code if feed_result else None, "discovered": len(candidates)})
-            except CollectionError as exc:
-                job["failed"] += 1
-                stats_code = 1
-                job["error_codes"].append(exc.code)
-                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "failed", "error_code": exc.code})
-    finally:
-        store.close()
-    return job, stats_code
-
-
-def _store_candidate(store, dataset_id, source, provider, candidate: Candidate, policy, job):
-    source_url = candidate.url
-    metadata = {"feed_url": candidate.source_url} if candidate.source_url else {}
-    summary = candidate.summary
-    if summary:
-        metadata["summary"] = summary
-    item_type = "article"
-    item_status = "metadata_only"
-    published_at = candidate.published_at
-    if isinstance(provider, HTTPProvider):
-        effective_policy = dict(policy)
-        if source.get("rights_status") == "permitted" and source.get("permission_basis"):
-            effective_policy["content_mode"] = "permitted_fulltext"
-            effective_policy["permission_basis"] = source["permission_basis"]
-        else:
-            effective_policy["content_mode"] = "metadata_only"
-            effective_policy.pop("permission_basis", None)
-        result, extracted = provider.fetch(candidate, effective_policy)
-        if result.status != "ok":
-            job["failed"] += 1
-            job["error_codes"].append(result.error_code or "UNAVAILABLE")
-            return False
-        source_url = result.url
-        metadata["summary"] = extracted.get("content") or summary or ""
-        if extracted.get("title"):
-            candidate.title = extracted["title"]
-        item_status = extracted["status"]
-    item = {"schema_version": "1.0", "id": "pending", "revision": 1, "type": item_type,
-            "title": candidate.title or source.get("title") or source["id"],
-            "source": {"provider": source["provider"], "platform": source.get("platform") or urlsplit(source_url).hostname,
-                       "external_id": candidate.external_id, "url": source_url,
-                       "published_at": published_at, "author": None},
-            "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-            "rights": {"status": source.get("rights_status", "unknown"), "notes": source.get("rights_notes", "")},
-            "assets": [], "metadata": metadata, "tags": [], "status": item_status}
-    errors = validate_content_item(item)
-    if errors:
-        job["failed"] += 1
-        job["error_codes"].append("INVALID_CONTENT_ITEM")
-        return False
-    outcome = store.put(dataset_id, item)
-    job[outcome] += 1
-    return True
-
-
 def _run_action(args) -> int:
     try:
         config = load_config(args.config)
         if args.command == "collect":
-            result, code = _collect(config, args.dataset)
+            result, code = collect_dataset(config, args.dataset)
             print(json.dumps(result, ensure_ascii=False))
             return code
-        store = _storage(config)
+        if args.command == "snapshot":
+            live_db = resolve_data_root(config) / config["storage"].get("sqlite", "index.sqlite")
+            if Path(args.output).expanduser().resolve() == live_db.resolve():
+                raise ConfigError("snapshot output cannot overwrite the live database")
+        store = _storage(config, read_only=True)
         try:
             if args.command == "query":
-                rows = store.query(args.dataset, args.type, args.limit)
+                rows = store.query(args.dataset, args.type, args.limit, args.history)
                 print(json.dumps(rows, ensure_ascii=False, indent=2) if args.json else "\n".join(f"{x['title']} — {x['source']['url']}" for x in rows))
             elif args.command == "status":
                 rows = store.query(args.dataset, limit=1_000_000)
                 print(json.dumps({"dataset": args.dataset, "items": len(rows)}, ensure_ascii=False))
             elif args.command == "export":
-                rows = store.export(args.dataset)
-                target = resolve_data_root(config) / "exports" / args.dataset / f"catalog.{args.format}"
+                rows = store.export(args.dataset, args.history)
+                export_root = resolve_data_root(config) / "exports" / args.dataset
+                generation = str(uuid.uuid4())
+                target = export_root / f"generation-{generation}.{args.format}"
                 if args.format == "jsonl":
                     body = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
                 else:
                     body = "\n".join(f"- [{r['title']}]({r['source']['url']})" for r in rows) + "\n"
                 _atomic_write(target, body)
-                manifest = {"schema_version": "1.0", "generation": str(uuid.uuid4()),
+                _atomic_write(export_root / f"catalog.{args.format}", body)
+                manifest = {"schema_version": "1.0", "generation": generation,
                             "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                            "cursor": None, "count": len(rows),
+                            "cursor": _export_cursor(config, args.dataset, store), "count": len(rows),
                             "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                            "format": args.format}
-                _atomic_write(target.with_name("manifest.json"), json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-                print(str(target))
+                            "format": args.format, "artifact": target.name}
+                _atomic_write(export_root / f"manifest.{args.format}.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+                print(str(export_root / f"manifest.{args.format}.json"))
             elif args.command == "snapshot":
-                _snapshot(store, args.output)
+                _snapshot(store, args.output, args.history)
                 print(str(Path(args.output).resolve()))
             return 0
         finally:
             store.close()
-    except (ConfigError, ValueError, OSError, sqlite3.Error) as exc:
+    except (ConfigError, ValueError, OSError, sqlite3.Error, StorageError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
 
 
-def _snapshot(store, output: str) -> None:
+def _snapshot(store, output: str, history: bool = False) -> None:
     target = Path(output).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".snapshot-", suffix=".sqlite", dir=target.parent)
     os.close(fd)
     try:
         db = sqlite3.connect(tmp)
-        db.executescript("CREATE TABLE content_items(id TEXT, revision INTEGER, type TEXT, title TEXT, source_url TEXT, payload TEXT, PRIMARY KEY(id,revision)); CREATE VIEW v_content_items_v1 AS SELECT id,revision,type,title,source_url FROM content_items;")
-        rows = store.export("__all__") if False else []
+        db.executescript("CREATE TABLE content_items(id TEXT, revision INTEGER, type TEXT, title TEXT, source_url TEXT, payload TEXT, PRIMARY KEY(id,revision)); CREATE VIEW v_content_items_v1 AS SELECT id,revision,type,title,source_url FROM content_items; CREATE TABLE dataset_items(dataset TEXT,id TEXT,revision INTEGER,PRIMARY KEY(dataset,id)); CREATE VIEW v_dataset_items_v1 AS SELECT dataset,id,revision FROM dataset_items; CREATE TABLE content_assets(id TEXT,revision INTEGER,path TEXT,mime TEXT,sha256 TEXT,size_bytes INTEGER,rights_status TEXT,content BLOB,PRIMARY KEY(id,revision,path)); CREATE VIEW v_content_assets_v1 AS SELECT id,revision,path,mime,sha256,size_bytes,rights_status,content FROM content_assets;")
+        rows = []
+        memberships = []
         if hasattr(store, "db"):
-            rows = [json.loads(r[0]) for r in store.db.execute("SELECT payload FROM items").fetchall()]
+            clause = "" if history else "WHERE revision=(SELECT MAX(j.revision) FROM items j WHERE j.identity=i.identity)"
+            rows = [json.loads(r[0]) for r in store.db.execute(f"SELECT payload FROM items i {clause}").fetchall()]
+            memberships = [tuple(row) for row in store.db.execute("SELECT dataset,identity FROM dataset_items")]
         elif hasattr(store, "index"):
-            rows = [json.loads(r[0]) for r in store.index.db.execute("SELECT payload FROM items").fetchall()]
+            clause = "" if history else "WHERE revision=(SELECT MAX(j.revision) FROM items j WHERE j.identity=i.identity)"
+            rows = [json.loads(r[0]) for r in store.index.db.execute(f"SELECT payload FROM items i {clause}").fetchall()]
+            memberships = [tuple(row) for row in store.index.db.execute("SELECT dataset,identity FROM dataset_items")]
         elif hasattr(store, "root"):
-            for dataset_path in (store.root / "datasets").glob("*/items/*/*/item.json"):
-                rows.append(json.loads(dataset_path.read_text(encoding="utf-8")))
+            paths = (store.root / "datasets").glob("*/items/*/*/item.json") if history else (store.root / "datasets").glob("*/items/*/latest.json")
+            for latest_path in paths:
+                if history:
+                    item_path = latest_path
+                    record = {}
+                else:
+                    record = json.loads(latest_path.read_text(encoding="utf-8"))
+                    item_path = latest_path.parent / str(record["revision"]) / "item.json"
+                if item_path.is_file():
+                    row = json.loads(item_path.read_text(encoding="utf-8"))
+                    if not history:
+                        row["last_seen"] = record.get("last_seen")
+                    rows.append(row)
+                    memberships.append((latest_path.parents[2].name, latest_path.parents[0].name))
             unique = {(row["id"], row["revision"]): row for row in rows}
             rows = list(unique.values())
+        db.executemany("INSERT INTO dataset_items(dataset,id,revision) VALUES(?,?,?)", [(dataset,id,next(row["revision"] for row in rows if row["id"]==id)) for dataset,id in memberships if any(row["id"]==id for row in rows)])
         db.executemany("INSERT INTO content_items VALUES(?,?,?,?,?,?)", [(r["id"], r["revision"], r["type"], r["title"], r["source"]["url"], json.dumps(r, ensure_ascii=False)) for r in rows])
+        asset_rows = []
+        for record in rows:
+            for asset in record.get("assets", []):
+                content = None
+                if hasattr(store, "db"):
+                    found = store.db.execute("SELECT content FROM content_assets WHERE identity=? AND revision=? AND path=?", (record["id"], record["revision"], asset["path"])).fetchone()
+                    content = found[0] if found else None
+                elif hasattr(store, "index"):
+                    found = store.index.db.execute("SELECT content FROM content_assets WHERE identity=? AND revision=? AND path=?", (record["id"], record["revision"], asset["path"])).fetchone()
+                    content = found[0] if found else None
+                elif hasattr(store, "root"):
+                    asset_path = (store.root / asset["path"]).resolve()
+                    if asset_path.is_relative_to(store.root.resolve()) and asset_path.is_file():
+                        content = asset_path.read_bytes()
+                asset_rows.append((record["id"], record["revision"], asset["path"], asset["mime"], asset["sha256"], asset["size_bytes"], asset["rights_status"], content))
+        db.executemany("INSERT INTO content_assets VALUES(?,?,?,?,?,?,?,?)", asset_rows)
         db.commit(); db.close(); os.replace(tmp, target)
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        _atomic_write(target.with_name(target.name + ".manifest.json"), json.dumps({"schema_version": "1.0", "generation": str(uuid.uuid4()), "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "count": len(rows), "sha256": digest, "artifact": target.name}, indent=2) + "\n")
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -264,12 +233,23 @@ def _atomic_write(path: Path, content: str) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
+def _export_cursor(config, dataset: str, store) -> dict:
+    configured = next((item for item in config["datasets"] if item["id"] == dataset), {})
+    result = {}
+    for source in configured.get("sources", []):
+        key = f"{dataset}--{source['id']}"
+        value = store.get_checkpoint(key)
+        if value:
+            result[source["id"]] = json.loads(value)
+    return result
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "init":
         return _init(args.config)
     if args.command == "doctor":
-        return _doctor(args.config, args.json)
+        return _doctor(args.config, args.json, args.probe)
     return _run_action(args)
 
 

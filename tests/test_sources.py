@@ -42,6 +42,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/rate-long":
+            self.send_response(429)
+            self.send_header("Retry-After", "30")
+            self.end_headers()
+            return
+        if self.path == "/cycle":
+            body = b'''<rss xmlns:atom="http://www.w3.org/2005/Atom"><channel><item><title>One</title><link>/story/1</link></item><atom:link rel="next" href="/cycle"/></channel></rss>'''
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/page":
             body = b"<html><head><title>Test page</title><script>bad text</script></head><body><p>Hello</p></body></html>"
             self.send_response(200)
@@ -117,4 +129,18 @@ def test_rate_limit_retry_honors_retry_after_zero(local_server):
     result = client.get(local_server + "/rate")
     assert result.status == "ok"
     assert Handler.hits == 2
+
+
+def test_long_retry_after_is_deferred_without_sleeping(local_server):
+    Handler.hits = 0
+    result = SafeHTTPClient(allow_hosts={"localhost"}).get(local_server + "/rate-long")
+    assert result.error_code == "RATE_LIMITED"
+    assert Handler.hits == 1
+
+
+def test_feed_pagination_cycle_returns_partial_candidates_and_error(local_server):
+    provider = NativeRSSProvider(SafeHTTPClient(allow_hosts={"localhost"}))
+    candidates, _, result = provider.discover({"url": local_server + "/cycle"})
+    assert len(candidates) == 1
+    assert result.error_code == "PAGINATION_CYCLE"
 
