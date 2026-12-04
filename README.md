@@ -1,6 +1,6 @@
 # Content Intelligence
 
-Standalone multimodal content collection and sharing toolkit. CI-001 provides `ci init` / `ci doctor`; CI-002 validates ContentItem v1 and semantic revisions; CI-003 validates offline Dataset/Source configuration; CI-008 adds file, SQLite, and hybrid persistence APIs.
+Standalone multimodal content collection and sharing toolkit. Current scope includes `ci init` / `ci doctor`, ContentItem v1 validation, Dataset/Source config validation, file/SQLite/Hybrid storage, native RSS/Atom and bounded HTTP collection, and read-only exports/snapshots.
 
 ## Quick start
 
@@ -12,16 +12,24 @@ python -m venv .venv
 python -m pip install -e .
 ci init --config config.yaml
 ci doctor --config config.yaml --json
+ci collect --config config.yaml --dataset ai-news --once --json
+ci query --config config.yaml --dataset ai-news --type article --limit 20 --json
+ci export --config config.yaml --dataset ai-news --format jsonl
+ci snapshot --config config.yaml --output ./exports/snapshot.sqlite
 ```
 
-`ci init` uses a packaged template, creates the file exclusively, and never overwrites an existing file. The starter config contains no source URLs and does not initiate network access.
+`ci init` loads its packaged template, creates the file exclusively, and never overwrites. The starter config contains no source URLs, so collection has nothing to fetch until you add sources. Data remains local; do not commit collected content or credentials.
+
+## Collection policy and security
+
+Native providers support RSS 2.0, Atom, and HTTP(S) webpages. Private, loopback, and link-local addresses are denied unless the exact hostname is allowlisted for a local fixture or explicitly authorized service. Redirects are revalidated, DNS addresses are pinned to the connection, response size/redirect limits apply, and credentials in URLs are denied. Metadata only is the default; full text requires a source marked `rights_status: permitted` with a `permission_basis`. Optional external providers remain disabled and unsupported providers report that state explicitly.
 
 ## Content and storage APIs
 
-`content_intelligence.content_item.validate_content_item(item, asset_root=...)` validates the v1 schema, HTTP(S) source URI, timezone-aware timestamps, safe POSIX asset paths, and (when a root is given) file containment, SHA-256, and size. `content_revision_hash` excludes fetch time, revision and provider. `content_identity` uses platform plus external ID when present, otherwise a conservatively canonicalized URL.
+`content_intelligence.content_item.validate_content_item(item, asset_root=...)` validates schema, timestamp/URL rules, safe asset paths, and optional asset hashes/sizes. Semantic hashes omit fetch time, provider, revision, and storage path. `content_intelligence.storage.open_storage(mode, root, sqlite_path)` supports `file`, `sqlite`, and `hybrid`; a second writer is refused.
 
-`content_intelligence.storage.open_storage(mode, root, sqlite_path)` opens `file`, `sqlite`, or `hybrid` storage. Each backend supports `put`, `get`, `query`, `checkpoint`, and `export`; a second writer is refused. The APIs are implemented and fixture-tested, but are not wired to source collection or the CLI yet.
+Exports include a JSON manifest with generation, record count, and SHA-256. `examples/read_exports.py` reads JSONL or SQLite snapshots using only Python's standard library and emits source links; it does not import this package.
 
 ## Scope
 
-See `TASKS.md`, `ACCEPTANCE.md`, and `REPORT.md`. Native RSS/HTTP providers, command-line collection, external read examples, recovery fault injection, and real-source acceptance remain outstanding.
+See `TASKS.md`, `ACCEPTANCE.md`, and `REPORT.md`. Durable crash recovery/fault injection, delete tombstones, a recurring scheduler, full cross-platform CI results, and real sustained reliability evaluation remain outstanding. Real acceptance evidence and limitations are recorded in `REPORT.md`.

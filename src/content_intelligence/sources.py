@@ -1,0 +1,324 @@
+"""Native RSS/Atom and bounded HTTP collection primitives."""
+from __future__ import annotations
+
+import email.utils
+import html
+import http.client
+import ipaddress
+import re
+import socket
+import ssl
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+from content_intelligence.content_item import canonicalize_url, normalize_utc_timestamp
+
+
+@dataclass
+class FetchResult:
+    status: str
+    url: str
+    fetched_at: str
+    status_code: int | None = None
+    body: bytes = b""
+    headers: dict[str, str] = field(default_factory=dict)
+    error_code: str | None = None
+    message: str | None = None
+
+
+@dataclass
+class Candidate:
+    url: str
+    title: str = ""
+    external_id: str | None = None
+    published_at: str | None = None
+    summary: str | None = None
+    source_url: str | None = None
+
+
+class CollectionError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class SafeHTTPClient:
+    """HTTP client that pins the TCP connection to a vetted DNS address."""
+    def __init__(self, timeout: float = 30, max_bytes: int = 10_485_760,
+                 allow_hosts: set[str] | None = None, max_redirects: int = 5):
+        self.timeout = timeout
+        self.max_bytes = max_bytes
+        self.allow_hosts = {host.lower() for host in (allow_hosts or set())}
+        self.max_redirects = max_redirects
+
+    def get(self, url: str, headers: dict[str, str] | None = None) -> FetchResult:
+        current = url
+        for redirect_count in range(self.max_redirects + 1):
+            result = self._get_once(current, headers or {})
+            retries = 0
+            while (result.error_code == "RATE_LIMITED" or (result.status_code or 0) >= 500) and retries < 2:
+                delay = _retry_delay(result.headers.get("retry-after"), retries)
+                time.sleep(delay)
+                result = self._get_once(current, headers or {})
+                retries += 1
+            if result.status_code not in {301, 302, 303, 307, 308}:
+                return result
+            location = result.headers.get("location")
+            if not location:
+                raise CollectionError("REDIRECT_INVALID", "redirect missing Location")
+            if redirect_count >= self.max_redirects:
+                raise CollectionError("REDIRECT_LIMIT", "too many redirects")
+            current = urljoin(current, location)
+        raise CollectionError("REDIRECT_LIMIT", "too many redirects")
+
+    def _get_once(self, url: str, headers: dict[str, str]) -> FetchResult:
+        try:
+            parts = urlsplit(url)
+            if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
+                raise CollectionError("POLICY_DENIED", "only credential-free HTTP(S) URLs are allowed")
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+            host = parts.hostname.lower()
+            addresses = sorted({item[4][0] for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)})
+            if not addresses:
+                raise CollectionError("UNAVAILABLE", "host resolved to no addresses")
+            for address in addresses:
+                ip = ipaddress.ip_address(address.split("%", 1)[0])
+                if host not in self.allow_hosts and not ip.is_global:
+                    raise CollectionError("POLICY_DENIED", "private, loopback, or non-public address denied")
+            target_ip = addresses[0]
+            path = parts.path or "/"
+            if parts.query:
+                path += "?" + parts.query
+            conn: http.client.HTTPConnection
+            if parts.scheme == "https":
+                conn = _PinnedHTTPSConnection(host, target_ip, port, self.timeout)
+            else:
+                conn = _PinnedHTTPConnection(host, target_ip, port, self.timeout)
+            req_headers = {"User-Agent": "ContentIntelligence/0.1 (+native collection)", "Accept": "application/rss+xml, application/atom+xml, text/html, */*", **headers}
+            conn.request("GET", path, headers=req_headers)
+            response = conn.getresponse()
+            response_headers = {key.lower(): value for key, value in response.getheaders()}
+            if int(response_headers.get("content-length", "0") or 0) > self.max_bytes:
+                conn.close()
+                raise CollectionError("RESPONSE_TOO_LARGE", "response exceeds configured byte limit")
+            body = response.read(self.max_bytes + 1)
+            status = response.status
+            conn.close()
+            if len(body) > self.max_bytes:
+                raise CollectionError("RESPONSE_TOO_LARGE", "response exceeds configured byte limit")
+            return FetchResult("not_modified" if status == 304 else "ok" if 200 <= status < 300 else "http_error",
+                               canonicalize_url(url), _now(), status, body, response_headers,
+                               None if 200 <= status < 400 else _status_error(status),
+                               None if 200 <= status < 400 else f"HTTP {status}")
+        except CollectionError:
+            raise
+        except (OSError, TimeoutError, ssl.SSLError, http.client.HTTPException, ValueError) as exc:
+            raise CollectionError("TIMEOUT" if isinstance(exc, TimeoutError) else "UNAVAILABLE", str(exc)) from exc
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, ip: str, port: int, timeout: float):
+        super().__init__(host, port, timeout=timeout)
+        self.original_host, self.ip = host, ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self.ip, self.port), self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, ip: str, port: int, timeout: float):
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self.original_host, self.ip = host, ip
+
+    def connect(self):
+        raw = socket.create_connection((self.ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.original_host)
+
+
+class NativeRSSProvider:
+    def __init__(self, client: SafeHTTPClient | None = None):
+        self.client = client or SafeHTTPClient()
+        self.name = "native_rss"
+        self.version = "0.1"
+
+    def health(self) -> dict[str, Any]:
+        return {"provider": self.name, "version": self.version, "available": True,
+                "capabilities": ["rss", "atom", "conditional_get"]}
+
+    def discover(self, source: dict[str, Any], checkpoint: dict[str, str] | None = None,
+                 max_pages: int = 5) -> tuple[list[Candidate], dict[str, str], FetchResult]:
+        url = source["url"]
+        headers = {}
+        if checkpoint:
+            if checkpoint.get("etag"):
+                headers["If-None-Match"] = checkpoint["etag"]
+            if checkpoint.get("last_modified"):
+                headers["If-Modified-Since"] = checkpoint["last_modified"]
+        candidates: list[Candidate] = []
+        next_url = url
+        latest = None
+        for _ in range(max(1, min(max_pages, 10))):
+            latest = self.client.get(next_url, headers)
+            if latest.status == "not_modified":
+                return [], checkpoint or {}, latest
+            if latest.status != "ok":
+                raise CollectionError(latest.error_code or "UNAVAILABLE", latest.message or "feed request failed")
+            page_items, next_link = _parse_feed(latest.body, next_url)
+            candidates.extend(page_items)
+            if not next_link:
+                break
+            next_url = next_link
+            headers = {}
+        assert latest is not None
+        new_cursor = {"etag": latest.headers.get("etag", ""),
+                      "last_modified": latest.headers.get("last-modified", "")}
+        return candidates, new_cursor, latest
+
+    def fetch(self, candidate: Candidate, policy: dict[str, Any] | None = None) -> FetchResult:
+        return self.client.get(candidate.url)
+
+
+class HTTPProvider:
+    def __init__(self, client: SafeHTTPClient | None = None):
+        self.client = client or SafeHTTPClient()
+        self.name = "http"
+        self.version = "0.1"
+
+    def health(self) -> dict[str, Any]:
+        return {"provider": self.name, "version": self.version, "available": True,
+                "capabilities": ["webpage_metadata", "permitted_fulltext"]}
+
+    def discover(self, source: dict[str, Any], checkpoint: dict[str, str] | None = None):
+        return [Candidate(source["url"], source_url=source["url"])], checkpoint or {}, None
+
+    def fetch(self, candidate: Candidate, policy: dict[str, Any] | None = None) -> tuple[FetchResult, dict[str, Any]]:
+        result = self.client.get(candidate.url)
+        if result.status != "ok":
+            return result, {"status": "failed", "title": candidate.title}
+        title, text = extract_html(result.body)
+        fulltext = bool((policy or {}).get("content_mode") == "permitted_fulltext"
+                        and (policy or {}).get("permission_basis"))
+        return result, {"status": "processed" if text and fulltext else "metadata_only",
+                        "title": title or candidate.title, "content": text if fulltext else None,
+                        "source_url": result.url, "fetched_at": result.fetched_at}
+
+
+def _parse_feed(data: bytes, base_url: str) -> tuple[list[Candidate], str | None]:
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise CollectionError("PARSE_FAILED", "feed XML is invalid") from exc
+    candidates: list[Candidate] = []
+    next_link = None
+    local = lambda tag: tag.rsplit("}", 1)[-1].lower()
+    feed_type = local(root.tag)
+    if feed_type == "rss":
+        channel = next((node for node in root if local(node.tag) == "channel"), root)
+        nodes = [node for node in channel if local(node.tag) == "item"]
+        for node in channel:
+            if local(node.tag) == "link" and node.attrib.get("rel") == "next":
+                next_link = urljoin(base_url, node.attrib.get("href") or (node.text or "").strip())
+    elif feed_type == "feed":
+        nodes = [node for node in root if local(node.tag) == "entry"]
+        for node in root:
+            if local(node.tag) == "link" and node.attrib.get("rel") == "next":
+                next_link = urljoin(base_url, node.attrib.get("href", ""))
+    else:
+        raise CollectionError("PARSE_FAILED", "document is not RSS 2.0 or Atom")
+    for node in nodes:
+        values: dict[str, str] = {}
+        link = None
+        for child in node:
+            name = local(child.tag)
+            value = " ".join("".join(child.itertext()).split())
+            if name == "link":
+                link = child.attrib.get("href") or value or link
+            elif name not in values and value:
+                values[name] = value
+        item_url = urljoin(base_url, link or values.get("guid", ""))
+        if not item_url:
+            continue
+        raw_date = values.get("pubdate") or values.get("published") or values.get("updated")
+        published = _parse_external_date(raw_date)
+        candidates.append(Candidate(item_url, values.get("title", ""), values.get("guid") or values.get("id"),
+                                    published, values.get("description") or values.get("summary"), base_url))
+    return candidates, next_link
+
+
+class _TextExtractor(HTMLParser):
+    BLOCKED = {"script", "style", "noscript", "svg"}
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = []
+        self.body = []
+        self._blocked = 0
+        self._in_title = False
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in self.BLOCKED:
+            self._blocked += 1
+        if tag == "title":
+            self._in_title = True
+        if tag in {"p", "div", "br", "li", "h1", "h2", "h3"}:
+            self.body.append("\n")
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in self.BLOCKED and self._blocked:
+            self._blocked -= 1
+        if tag == "title":
+            self._in_title = False
+        if tag in {"p", "div", "br", "li", "h1", "h2", "h3"}:
+            self.body.append("\n")
+    def handle_data(self, data):
+        if self._blocked:
+            return
+        cleaned = " ".join(data.split())
+        if cleaned:
+            (self.title if self._in_title else self.body).append(cleaned)
+
+
+def extract_html(data: bytes) -> tuple[str, str]:
+    parser = _TextExtractor()
+    parser.feed(data.decode("utf-8", errors="replace"))
+    return " ".join(parser.title).strip(), "\n".join(line.strip() for line in " ".join(parser.body).splitlines() if line.strip())
+
+
+def _parse_external_date(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            return None
+        return normalize_utc_timestamp(parsed.isoformat())
+    except (TypeError, ValueError, OverflowError):
+        try:
+            return normalize_utc_timestamp(value)
+        except ValueError:
+            return None
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _status_error(status: int) -> str:
+    return "RATE_LIMITED" if status == 429 else "AUTH_REQUIRED" if status in {401, 403} else "UNAVAILABLE"
+
+
+def _retry_delay(value: str | None, attempt: int) -> float:
+    if value:
+        try:
+            return min(3.0, max(0.0, float(value)))
+        except ValueError:
+            try:
+                when = email.utils.parsedate_to_datetime(value)
+                return min(3.0, max(0.0, (when - datetime.now(when.tzinfo)).total_seconds()))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return min(2 ** attempt, 3.0)

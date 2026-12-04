@@ -125,10 +125,16 @@ def content_revision_hash(item: dict[str, Any]) -> str:
     source = item.get("source", {})
     assets = [{key: asset.get(key) for key in ("type", "mime", "sha256", "rights_status", "language") if key in asset}
               for asset in item.get("assets", [])]
+    metadata = item.get("metadata", {})
+    if not isinstance(metadata, dict):
+        metadata = {}
     payload = {
         "type": item.get("type"), "title": item.get("title"),
-        "summary": item.get("summary", item.get("metadata", {}).get("summary")),
-        "stable_metadata": item.get("metadata", {}),
+        "summary": item.get("summary", metadata.get("summary")),
+        "content": item.get("content_hash", item.get("body_hash", item.get("content_text"))),
+        "stable_metadata": {key: metadata[key] for key in
+                             ("description", "language", "duration_seconds", "channel", "author", "category")
+                             if key in metadata},
         "published_at": normalize_utc_timestamp(source.get("published_at")),
         "assets": sorted(assets, key=lambda value: json.dumps(value, sort_keys=True)),
         "rights": item.get("rights"), "status": item.get("status"),

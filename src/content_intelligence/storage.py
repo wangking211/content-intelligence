@@ -21,6 +21,7 @@ class Storage(Protocol):
     def get(self, identity: str, revision: int | None = None) -> dict[str, Any] | None: ...
     def query(self, dataset: str, item_type: str | None = None, limit: int = 100) -> list[dict[str, Any]]: ...
     def checkpoint(self, source_id: str, value: str) -> None: ...
+    def get_checkpoint(self, source_id: str) -> str | None: ...
     def export(self, dataset: str) -> list[dict[str, Any]]: ...
     def close(self) -> None: ...
 
@@ -67,11 +68,12 @@ class FileStorage:
         item_dir = self.root / "datasets"
         for dataset_dir in item_dir.iterdir() if item_dir.exists() else []:
             base = dataset_dir / "items" / identity
+            item_revision = revision
             if revision is None:
                 latest = base / "latest.json"
                 if latest.is_file():
-                    revision = json.loads(latest.read_text(encoding="utf-8"))["revision"]
-            path = self._item_path(dataset_dir.name, identity, revision) if revision else None
+                    item_revision = json.loads(latest.read_text(encoding="utf-8"))["revision"]
+            path = self._item_path(dataset_dir.name, identity, item_revision) if item_revision else None
             if path and path.is_file():
                 return json.loads(path.read_text(encoding="utf-8"))
         return None
@@ -94,6 +96,10 @@ class FileStorage:
     def checkpoint(self, source_id: str, value: str) -> None:
         path = self.root / "checkpoints" / f"{source_id}.json"
         _atomic_json(path, {"cursor": value})
+
+    def get_checkpoint(self, source_id: str) -> str | None:
+        path = self.root / "checkpoints" / f"{source_id}.json"
+        return json.loads(path.read_text(encoding="utf-8")).get("cursor") if path.is_file() else None
 
     def export(self, dataset: str) -> list[dict[str, Any]]:
         return self.query(dataset, limit=1_000_000)
@@ -185,6 +191,10 @@ class SQLiteStorage:
         with self.db:
             self.db.execute("INSERT INTO checkpoints(source_id,cursor) VALUES(?,?) ON CONFLICT(source_id) DO UPDATE SET cursor=excluded.cursor", (source_id, value))
 
+    def get_checkpoint(self, source_id: str) -> str | None:
+        row = self.db.execute("SELECT cursor FROM checkpoints WHERE source_id=?", (source_id,)).fetchone()
+        return row[0] if row else None
+
     def export(self, dataset: str) -> list[dict[str, Any]]:
         return self.query(dataset, limit=1_000_000)
 
@@ -214,6 +224,9 @@ class HybridStorage:
 
     def checkpoint(self, source_id: str, value: str) -> None:
         self.index.checkpoint(source_id, value)
+
+    def get_checkpoint(self, source_id: str) -> str | None:
+        return self.index.get_checkpoint(source_id)
 
     def export(self, dataset: str) -> list[dict[str, Any]]:
         return self.index.export(dataset)
@@ -245,6 +258,7 @@ def _atomic_json(path: Path, value: Any) -> None:
     except Exception:
         Path(temp_name).unlink(missing_ok=True)
         raise
+
 
 
 
