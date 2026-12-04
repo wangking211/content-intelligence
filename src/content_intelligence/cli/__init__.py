@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from importlib.resources import files
 from pathlib import Path
 from typing import Sequence
 
@@ -25,15 +26,14 @@ def _parser() -> argparse.ArgumentParser:
 
 def _init(config_path: str) -> int:
     path = Path(config_path).expanduser().resolve()
-    if path.exists():
+    path.parent.mkdir(parents=True, exist_ok=True)
+    template = files("content_intelligence").joinpath("templates/config.example.yaml").read_text(encoding="utf-8")
+    try:
+        with path.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(template)
+    except FileExistsError:
         print(f"configuration already exists: {path}", file=sys.stderr)
         return 2
-    path.parent.mkdir(parents=True, exist_ok=True)
-    template = Path(__file__).resolve().parents[3] / "config.example.yaml"
-    if template.is_file():
-        path.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
-    else:
-        path.write_text("schema_version: '1.0'\nstorage:\n  mode: hybrid\n  root: ./data\n  sqlite: index.sqlite\nproviders: {}\npolicy: {}\ndatasets: []\n", encoding="utf-8")
     print(f"created configuration: {path}")
     return 0
 
@@ -44,7 +44,8 @@ def _doctor(config_path: str, as_json: bool) -> int:
         root = resolve_data_root(config)
         result = {"ok": True, "config": str(Path(config_path).expanduser().resolve()),
                   "storage_mode": config["storage"]["mode"], "data_root": str(root),
-                  "datasets": len(config["datasets"])}
+                  "datasets": len(config["datasets"]),
+                  "providers": {name: settings.get("enabled", False) for name, settings in config.get("providers", {}).items()}}
         if as_json:
             print(json.dumps(result, ensure_ascii=False))
         else:
