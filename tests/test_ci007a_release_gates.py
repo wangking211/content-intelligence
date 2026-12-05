@@ -230,17 +230,17 @@ def test_kill_runner_during_feed_read_preserves_checkpoint_and_retry_is_idempote
 
         # The OS may finish releasing Windows byte-range locks shortly after
         # the process is signaled. Prove release within a bound before restart.
-        lock_path = root / "jobs" / ".scheduler.lock"
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                lock_probe = _SingleWriter(lock_path)
-                lock_probe.close()
-                break
-            except StorageError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.05)
+        for lock_path in (root / "jobs" / ".scheduler.lock", root / ".file-writer.lock"):
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    lock_probe = _SingleWriter(lock_path)
+                    lock_probe.close()
+                    break
+                except StorageError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
 
         runner_two = launch()
         deadline = time.monotonic() + 25
@@ -256,7 +256,12 @@ def test_kill_runner_during_feed_read_preserves_checkpoint_and_retry_is_idempote
                 break
             time.sleep(0.05)
         assert interrupted_job and interrupted_job["status"] == "interrupted"
-        assert completed_job and completed_job["status"] == "succeeded"
+        assert completed_job and completed_job["status"] == "succeeded", {
+            "runner": read_jobs(jobs_dir),
+            "schedule": json.loads((jobs_dir / "schedule.json").read_text(encoding="utf-8")),
+            "heartbeat": json.loads((jobs_dir / "runner.json").read_text(encoding="utf-8")),
+            "request": json.loads((jobs_dir / "requests" / f"{manual_request['request_id']}.json").read_text(encoding="utf-8"))
+        }
         assert entered_replay.is_set(), "queued manual request did not run after the scheduled retry"
         reader = FileStorage(root, read_only=True)
         checkpoint_after_retry = json.loads(reader.get_checkpoint("news--feed"))
