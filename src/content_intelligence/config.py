@@ -32,6 +32,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
         raise ConfigError("config root must be a mapping")
     validate_config(data)
     data["_config_dir"] = str(config_path.parent)
+    data["_config_path"] = str(config_path)
     return data
 
 
@@ -154,9 +155,6 @@ def validate_config(data: dict[str, Any]) -> None:
         where = f"datasets[{index}]"
         if not isinstance(dataset, dict):
             raise ConfigError(f"{where} must be a mapping")
-        extra_dataset = set(dataset) - {"id", "enabled", "interval_seconds", "schedule", "sources"}
-        if extra_dataset:
-            raise ConfigError(f"{where} has unknown option(s): {', '.join(sorted(extra_dataset))}")
         dataset_id = dataset.get("id")
         _validate_slug(dataset_id, f"{where}.id")
         if dataset_id in dataset_ids:
@@ -176,12 +174,6 @@ def validate_config(data: dict[str, Any]) -> None:
             source_where = f"{where}.sources[{source_index}]"
             if not isinstance(source, dict):
                 raise ConfigError(f"{source_where} must be a mapping")
-            source_fields = {"id", "type", "url", "provider", "enabled", "interval_seconds", "schedule", "allow_hosts",
-                             "route", "title", "platform", "rights_status", "rights_notes", "permission_basis",
-                             "publisher_url", "item_type", "include_subtitles", "subtitle_languages"}
-            extra_source = set(source) - source_fields
-            if extra_source:
-                raise ConfigError(f"{source_where} has unknown option(s): {', '.join(sorted(extra_source))}")
             for field in ("id", "type", "url", "provider"):
                 if field not in source:
                     raise ConfigError(f"{source_where}.{field} is required")

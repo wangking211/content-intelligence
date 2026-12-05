@@ -38,6 +38,7 @@ def _snapshot_bytes(rows: list[dict[str, Any]], store) -> bytes:
             CREATE TABLE dataset_items(dataset TEXT,id TEXT,revision INTEGER,PRIMARY KEY(dataset,id));
             CREATE TABLE content_assets(id TEXT,revision INTEGER,path TEXT,mime TEXT,sha256 TEXT,size_bytes INTEGER,rights_status TEXT,content BLOB,PRIMARY KEY(id,revision,path));
             CREATE VIEW v_content_items_v1 AS SELECT id,revision,type,title,source_url FROM content_items;
+            CREATE VIEW v_dataset_items_v1 AS SELECT dataset,id,revision FROM dataset_items;
             CREATE VIEW v_content_assets_v1 AS SELECT id,revision,path,mime,sha256,size_bytes,rights_status,content FROM content_assets;
         """)
         db.executemany("INSERT INTO content_items VALUES(?,?,?,?,?,?)", [
@@ -58,6 +59,10 @@ def _snapshot_bytes(rows: list[dict[str, Any]], store) -> bytes:
                     path = (root / asset["path"]).resolve()
                     if path.is_relative_to(root.resolve()) and path.is_file():
                         content = path.read_bytes()
+                if content is None:
+                    raise ValueError(f"export asset is missing: {asset['path']}")
+                if len(content) != asset["size_bytes"] or hashlib.sha256(content).hexdigest() != asset["sha256"]:
+                    raise ValueError(f"export asset integrity mismatch: {asset['path']}")
                 assets.append((row["id"], row["revision"], asset["path"], asset["mime"], asset["sha256"],
                                asset["size_bytes"], asset["rights_status"], content))
         db.executemany("INSERT INTO content_assets VALUES(?,?,?,?,?,?,?,?)", assets)
@@ -77,6 +82,13 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
                          root / config["storage"].get("sqlite", "index.sqlite"), read_only=True,
                          max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
     try:
+        raw_db = getattr(store, "db", None) or getattr(getattr(store, "index", None), "db", None)
+        if raw_db is not None:
+            raw_db.execute("BEGIN")
+        catalog_path = root / "catalog.json"
+        catalog_generation = None
+        if catalog_path.is_file():
+            catalog_generation = json.loads(catalog_path.read_text(encoding="utf-8")).get("generation")
         rows = store.export(dataset_id, history=False)
         store._export_dataset = dataset_id
         configured_dataset = next((d for d in config.get("datasets", []) if d.get("id") == dataset_id), {})
@@ -105,16 +117,28 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
                 body = _snapshot_bytes(rows, store)
             else:
                 raise ValueError(f"unsupported export format: {fmt}")
+            if catalog_generation is not None:
+                current = json.loads(catalog_path.read_text(encoding="utf-8")).get("generation")
+                if current != catalog_generation:
+                    raise RuntimeError("file catalog changed during export; retry to publish a consistent generation")
             suffix = "sqlite" if fmt == "sqlite" else fmt
             generation_path = target_dir / f"generation-{generation}.{suffix}"
             _atomic_bytes(generation_path, body)
             manifest = {"schema_version": "1.0", "generation": generation,
                         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                        "cursor": cursor, "count": len(rows), "sha256": hashlib.sha256(body).hexdigest(),
+                        "source_checkpoints": cursor,
+                        "change_capture": "full_generation" if config["storage"]["mode"] == "file" else "incomplete_outbox_cdc",
+                        "count": len(rows), "sha256": hashlib.sha256(body).hexdigest(),
                         "format": fmt, "artifact": generation_path.name}
             manifest_path = target_dir / f"manifest.{fmt}.json"
             # Manifest is the commit pointer; failures before this atomic replace keep its old generation.
             _atomic_bytes(manifest_path, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            # Keep the legacy stable artifact path for existing CLI consumers.
+            try:
+                _atomic_bytes(target_dir / f"catalog.{fmt}", body)
+            except OSError:
+                # The immutable generation and manifest are already valid; this pointer is compatibility-only.
+                pass
             result[fmt] = generation
         return result
     finally:

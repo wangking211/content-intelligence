@@ -23,6 +23,8 @@ ci snapshot --config config.yaml --output ./exports/snapshot.sqlite
 
 `ci init` loads its packaged template, creates the file exclusively, and never overwrites. The starter config contains no source URLs, so collection has nothing to fetch until you add sources. Data remains local; do not commit collected content or credentials.
 
+The Web workbench is optional and adds only FastAPI/Uvicorn: install with `python -m pip install -e ".[web]"`, then run `ci serve --config config.yaml --host 127.0.0.1 --port 8765`. It binds to loopback only, uses same-origin Host/Origin checks and CSRF tokens for mutations, and never accepts storage paths, executable commands, or provider service endpoints through the browser. Keep `ci run --config config.yaml` as the single scheduler process; Web collection and export requests are persisted under `storage.root/jobs/requests` and wait there while the runner is offline. See [`docs/deployment/web-workbench.md`](docs/deployment/web-workbench.md) for operator-managed Windows and systemd examples.
+
 ## Collection policy and security
 
 Native providers support RSS 2.0, Atom, and HTTP(S) webpages. Private, loopback, and link-local addresses are denied unless the exact hostname is allowlisted for a local fixture or explicitly authorized service. Redirects are revalidated, DNS addresses are pinned to the connection, response size/redirect limits apply, and credentials in URLs are denied. Metadata only is the default; full text requires `rights_status: permitted` and a `permission_basis`. Agent Reach is read-only with explicit channel allowlists; yt-dlp metadata mode never downloads media. Subtitle files require an additional provider and source opt-in plus permitted rights. No provider is auto-installed.

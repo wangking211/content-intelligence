@@ -52,6 +52,9 @@
         "provider": {
           "type": "string"
         },
+        "source_id": {
+          "type": ["string", "null"]
+        },
         "platform": {
           "type": ["string", "null"]
         },

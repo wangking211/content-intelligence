@@ -1,0 +1,223 @@
+"""Shared application operations used by the CLI and local Web workbench."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from content_intelligence.config import ConfigError, load_config, resolve_data_root, validate_config
+from content_intelligence.exports import publish_dataset_exports
+from content_intelligence.runner import list_jobs, schedule_status
+from content_intelligence.storage import open_storage
+
+
+def query_items(config: dict[str, Any], dataset: str, *, limit: int = 50, offset: int = 0,
+                item_type: str | None = None, history: bool = False,
+                source_id: str | None = None, rights: str | None = None,
+                status: str | None = None, keyword: str | None = None) -> dict[str, Any]:
+    if not 1 <= limit <= 1_000_000 or offset < 0:
+        raise ValueError("limit must be 1..1000000 and offset must be non-negative")
+    store = _open(config)
+    try:
+        if not any((source_id, rights, status, keyword)):
+            return {"items": store.query(dataset, item_type, limit, history, offset),
+                    "total": store.count(dataset, item_type, history), "limit": limit, "offset": offset}
+        def matches(row):
+            return ((not source_id or row.get("source", {}).get("source_id") == source_id)
+                    and (not rights or row.get("rights", {}).get("status", "unknown") == rights)
+                    and (not status or row.get("status") == status)
+                    and (not keyword or keyword.casefold() in (str(row.get("title", "")) + " " + str(row.get("metadata", {}).get("summary", ""))).casefold()))
+        filtered = []
+        total = 0
+        scan_offset = 0
+        chunk_size = 500
+        while True:
+            rows = store.query(dataset, item_type, chunk_size, history, scan_offset)
+            if not rows: break
+            for row in rows:
+                if matches(row):
+                    if offset <= total < offset + limit: filtered.append(row)
+                    total += 1
+            scan_offset += len(rows)
+            if len(rows) < chunk_size: break
+        return {"items": filtered, "total": total, "limit": limit, "offset": offset}
+    finally:
+        store.close()
+
+
+def overview(config: dict[str, Any]) -> dict[str, Any]:
+    root = resolve_data_root(config)
+    jobs = list_jobs(config)
+    runner = runner_state(config)
+    return {"storage_mode": config["storage"]["mode"], "dataset_count": len(config["datasets"]),
+            "source_count": sum(len(d.get("sources", [])) for d in config["datasets"]),
+            "runner": runner, "recent_jobs": jobs[:10], "recent_exports": list_exports(config)[:5]}
+
+
+def jobs_page(config: dict[str, Any], *, dataset: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    if not 1 <= limit <= 1_000_000 or offset < 0: raise ValueError("invalid job pagination")
+    rows = list_jobs(config, dataset)
+    return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset}
+
+
+def health_summary(config: dict[str, Any], dataset: str) -> dict[str, Any]:
+    store = _open(config)
+    try:
+        return {"dataset": dataset, "items": store.count(dataset),
+                "sources": schedule_status(config, dataset), "runner": runner_state(config),
+                "storage_mode": config["storage"]["mode"]}
+    finally: store.close()
+
+
+def config_etag(path: str | Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def save_config(path: str | Path, config: dict[str, Any], expected_etag: str) -> str:
+    target = Path(path).expanduser().resolve()
+    if not target.is_file() or config_etag(target) != expected_etag:
+        raise ConfigError("CONFIG_VERSION_CONFLICT")
+    candidate = {key: value for key, value in config.items() if not key.startswith("_")}
+    validate_config(candidate)
+    target.with_suffix(target.suffix + ".bak").write_bytes(target.read_bytes())
+    body = yaml.safe_dump(candidate, allow_unicode=True, sort_keys=False).encode("utf-8")
+    fd, name = tempfile.mkstemp(prefix=".config-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body); stream.flush(); os.fsync(stream.fileno())
+        os.replace(name, target)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return hashlib.sha256(body).hexdigest()
+
+
+def enqueue_collection(config: dict[str, Any], dataset: str, source_id: str | None = None,
+                       request_id: str | None = None) -> dict[str, Any]:
+    request_id = request_id or __import__("uuid").uuid4().hex
+    if not all(ch.isalnum() or ch in "-_." for ch in request_id) or len(request_id) > 80:
+        raise ValueError("invalid request_id")
+    configured = next((d for d in config["datasets"] if d["id"] == dataset), None)
+    if configured is None or (source_id and not any(s["id"] == source_id for s in configured.get("sources", []))):
+        raise ValueError("unknown dataset or source")
+    root = resolve_data_root(config)
+    spool = root / "jobs" / "requests"
+    spool.mkdir(parents=True, exist_ok=True)
+    path = spool / f"{request_id}.json"
+    if (root / "jobs" / f"{request_id}.json").exists() and not path.exists():
+        raise ValueError("request_id conflicts with an existing job")
+    record = {"request_id": request_id, "dataset": dataset, "source_id": source_id,
+              "status": "queued", "queued_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()}
+    record["runner_status"] = runner_state(config).get("status", "offline")
+    if record["runner_status"] != "online": record["delivery"] = "pending_offline"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        previous = _read_json(path, {})
+        return {**previous, "duplicate": True}
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(record, stream, ensure_ascii=False)
+        stream.flush(); os.fsync(stream.fileno())
+    return record
+
+
+def enqueue_export(config: dict[str, Any], dataset: str, formats: list[str] | None = None,
+                   request_id: str | None = None) -> dict[str, Any]:
+    if dataset not in {d["id"] for d in config["datasets"]}:
+        raise ValueError("unknown dataset")
+    formats = formats or config.get("exports", {}).get("formats", ["jsonl", "markdown", "sqlite"])
+    if not isinstance(formats, list) or not formats or set(formats) - {"jsonl", "markdown", "sqlite"}:
+        raise ValueError("unsupported export format")
+    request_id = request_id or __import__("uuid").uuid4().hex
+    if not all(ch.isalnum() or ch in "-_." for ch in request_id) or len(request_id) > 80:
+        raise ValueError("invalid request_id")
+    spool = resolve_data_root(config) / "jobs" / "requests"
+    spool.mkdir(parents=True, exist_ok=True)
+    path = spool / f"{request_id}.json"
+    if (spool.parent / f"{request_id}.json").exists() and not path.exists():
+        raise ValueError("request_id conflicts with an existing job")
+    record = {"request_id": request_id, "operation": "export", "dataset": dataset,
+              "formats": formats, "status": "queued",
+              "queued_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()}
+    record["runner_status"] = runner_state(config).get("status", "offline")
+    if record["runner_status"] != "online": record["delivery"] = "pending_offline"
+    try: fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError: return {**_read_json(path, {}), "duplicate": True}
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(record, stream, ensure_ascii=False); stream.flush(); os.fsync(stream.fileno())
+    return record
+
+
+class RetryCooldown(ValueError):
+    def __init__(self, seconds: int):
+        self.seconds = max(1, int(seconds))
+        super().__init__("RETRY_COOLDOWN")
+
+
+def retry_job(config: dict[str, Any], job_id: str) -> dict[str, Any]:
+    if not job_id or len(job_id) > 80 or any(not (ch.isalnum() or ch in "-_.") for ch in job_id):
+        raise ValueError("invalid job id")
+    root = resolve_data_root(config)
+    try: job = json.loads((root / "jobs" / f"{job_id}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError): raise ValueError("job not found")
+    if job.get("status") not in {"failed", "partial", "interrupted"} or not job.get("source_id"):
+        raise ValueError("job is not retryable")
+    schedule = _read_json(root / "jobs" / "schedule.json", {"sources": {}})
+    key = f"{job.get('dataset')}/{job.get('source_id')}"
+    retry_after = schedule.get("sources", {}).get(key, {}).get("retry_after")
+    if retry_after:
+        try:
+            due = __import__("datetime").datetime.fromisoformat(retry_after.replace("Z", "+00:00"))
+            seconds = (due - __import__("datetime").datetime.now(__import__("datetime").timezone.utc)).total_seconds()
+            if seconds > 0: raise RetryCooldown(seconds)
+        except ValueError:
+            if str(retry_after).startswith("RETRY_COOLDOWN"): raise
+    return enqueue_collection(config, job["dataset"], job["source_id"])
+
+
+def runner_state(config: dict[str, Any]) -> dict[str, Any]:
+    state = _read_json(resolve_data_root(config) / "jobs" / "runner.json", {"status": "offline"})
+    try:
+        heartbeat = __import__("datetime").datetime.fromisoformat(state["heartbeat_at"].replace("Z", "+00:00"))
+        age = (__import__("datetime").datetime.now(__import__("datetime").timezone.utc) - heartbeat).total_seconds()
+        if age > 90: state = {**state, "status": "offline", "stale_seconds": int(age)}
+    except (KeyError, ValueError, TypeError): state = {**state, "status": "offline"}
+    return state
+
+
+def list_exports(config: dict[str, Any]) -> list[dict[str, Any]]:
+    root = resolve_data_root(config) / "exports"
+    result = []
+    for manifest in root.glob("*/manifest.*.json") if root.exists() else []:
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            result.append({"dataset": manifest.parent.name, "path": str(manifest.parent / data.get("artifact", "")), **data})
+        except (OSError, ValueError):
+            continue
+    return sorted(result, key=lambda item: item.get("created_at", ""), reverse=True)
+
+
+def publish_exports(config: dict[str, Any], dataset: str, formats: list[str] | None = None):
+    return publish_dataset_exports(config, dataset, formats)
+
+
+def providers(config: dict[str, Any]) -> dict[str, str]:
+    configured = config.get("providers", {})
+    return {name: "disabled" if settings.get("enabled") is False else "not_probed"
+            for name, settings in {**{name: {} for name in ("native_rss", "http", "rsshub", "crawl4ai", "agent_reach", "yt_dlp")}, **configured}.items()}
+
+
+def _open(config):
+    root = resolve_data_root(config)
+    return open_storage(config["storage"]["mode"], root,
+                        root / config["storage"].get("sqlite", "index.sqlite"), read_only=True,
+                        max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+
+
+def _read_json(path: Path, fallback):
+    try: return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError): return fallback

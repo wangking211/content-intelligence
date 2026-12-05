@@ -136,13 +136,14 @@ datasets: [{id: news, sources: []}]
     assert main(["export", "--config", str(config), "--dataset", "news", "--format", "jsonl"]) == 0
     manifest = tmp_path / "data/exports/news/manifest.jsonl.json"
     previous = manifest.read_text(encoding="utf-8")
-    original = cli_module._atomic_write
+    from content_intelligence import exports as exports_module
+    original = exports_module._atomic_bytes
 
     def fail_manifest(path, content):
         if str(path).endswith("manifest.jsonl.json"):
             raise OSError("injected manifest publication failure")
         return original(path, content)
 
-    monkeypatch.setattr(cli_module, "_atomic_write", fail_manifest)
+    monkeypatch.setattr(exports_module, "_atomic_bytes", fail_manifest)
     assert main(["export", "--config", str(config), "--dataset", "news", "--format", "jsonl"]) == 2
     assert manifest.read_text(encoding="utf-8") == previous

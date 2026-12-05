@@ -65,6 +65,10 @@ def _parser() -> argparse.ArgumentParser:
         elif name == "export":
             command.add_argument("--format", choices=("jsonl", "markdown"), required=True)
             command.add_argument("--history", action="store_true")
+    serve = sub.add_parser("serve", help="start the optional local Web workbench")
+    serve.add_argument("--config", default="config.yaml")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8765)
     snapshot = sub.add_parser("snapshot")
     snapshot.add_argument("--config", default="config.yaml")
     snapshot.add_argument("--output", required=True)
@@ -159,7 +163,8 @@ def _run_action(args) -> int:
             print(json.dumps(result, ensure_ascii=False))
             return code
         if args.command == "jobs":
-            print(json.dumps(list_jobs(config, args.dataset), ensure_ascii=False, indent=2))
+            from content_intelligence.services import jobs_page
+            print(json.dumps(jobs_page(config, dataset=args.dataset, limit=1_000_000)["items"], ensure_ascii=False, indent=2))
             return 0
         if args.command == "run":
             if args.once:
@@ -180,6 +185,20 @@ def _run_action(args) -> int:
             finally:
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
+        if args.command == "serve":
+            import ipaddress
+            try:
+                if not ipaddress.ip_address(args.host).is_loopback:
+                    raise ConfigError("Web workbench binds to loopback only")
+            except ValueError:
+                if args.host != "localhost": raise ConfigError("Web workbench binds to loopback only")
+            try:
+                import uvicorn
+                from content_intelligence.web import create_app
+            except ImportError as exc:
+                raise ConfigError("install the optional web extra: pip install content-intelligence[web]") from exc
+            uvicorn.run(create_app(args.config), host=args.host, port=args.port, access_log=False)
+            return 0
         if args.command == "snapshot":
             live_db = resolve_data_root(config) / config["storage"].get("sqlite", "index.sqlite")
             if Path(args.output).expanduser().resolve() == live_db.resolve():
@@ -187,39 +206,26 @@ def _run_action(args) -> int:
         store = _storage(config, read_only=True)
         try:
             if args.command == "query":
-                rows = store.query(args.dataset, args.type, args.limit, args.history)
+                from content_intelligence.services import query_items
+                rows = query_items(config, args.dataset, limit=args.limit, item_type=args.type, history=args.history)["items"]
                 print(json.dumps(rows, ensure_ascii=False, indent=2) if args.json else "\n".join(f"{x['title']} — {x['source']['url']}" for x in rows))
             elif args.command == "status":
-                rows = store.query(args.dataset, limit=1_000_000)
-                print(json.dumps({"dataset": args.dataset, "items": len(rows),
-                                  "sources": schedule_status(config, args.dataset)}, ensure_ascii=False))
+                from content_intelligence.services import health_summary
+                health = health_summary(config, args.dataset)
+                print(json.dumps({key: health[key] for key in ("dataset", "items", "sources")}, ensure_ascii=False))
             elif args.command == "changes":
                 print(json.dumps(store.changes(args.after, args.limit), ensure_ascii=False, indent=2))
             elif args.command == "export":
-                rows = store.export(args.dataset, args.history)
-                export_root = resolve_data_root(config) / "exports" / args.dataset
-                generation = str(uuid.uuid4())
-                target = export_root / f"generation-{generation}.{args.format}"
-                if args.format == "jsonl":
-                    body = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
-                else:
-                    body = "\n".join(f"- [{r['title']}]({r['source']['url']})" for r in rows) + "\n"
-                _atomic_write(target, body)
-                _atomic_write(export_root / f"catalog.{args.format}", body)
-                manifest = {"schema_version": "1.0", "generation": generation,
-                            "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                            "cursor": _export_cursor(config, args.dataset, store), "count": len(rows),
-                            "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                            "format": args.format, "artifact": target.name}
-                _atomic_write(export_root / f"manifest.{args.format}.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-                print(str(export_root / f"manifest.{args.format}.json"))
+                from content_intelligence.services import publish_exports
+                publish_exports(config, args.dataset, [args.format])
+                print(str(resolve_data_root(config) / "exports" / args.dataset / f"manifest.{args.format}.json"))
             elif args.command == "snapshot":
                 _snapshot(store, args.output, args.history)
                 print(str(Path(args.output).resolve()))
             return 0
         finally:
             store.close()
-    except (ConfigError, ValueError, OSError, sqlite3.Error, StorageError) as exc:
+    except (ConfigError, ValueError, OSError, RuntimeError, sqlite3.Error, StorageError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
 

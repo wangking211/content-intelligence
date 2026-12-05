@@ -125,7 +125,7 @@ def _retry_seconds(record: dict[str, Any], settings: dict[str, Any], code: str |
 
 
 def _run_due_locked(config: dict[str, Any], now: datetime | None, collect_fn: Callable = collect_dataset,
-                    random_value: float | None = None) -> list[dict[str, Any]]:
+                    random_value: float | None = None, stop: threading.Event | None = None) -> list[dict[str, Any]]:
     jobs_dir = resolve_data_root(config) / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     state_path = jobs_dir / "schedule.json"
@@ -163,6 +163,8 @@ def _run_due_locked(config: dict[str, Any], now: datetime | None, collect_fn: Ca
 
     results = []
     for key, dataset, source, spec, record in due:
+        if stop is not None and stop.is_set():
+            break
         attempt_now = _now() if wall_clock else now
         run_id = str(uuid.uuid4())
         attempt_at = iso_utc(attempt_now)
@@ -257,25 +259,164 @@ def run_forever(config: dict[str, Any], stop: threading.Event) -> int:
     jobs_dir = resolve_data_root(config) / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     lock = _SingleWriter(jobs_dir / ".scheduler.lock")
+    heartbeat = jobs_dir / "runner.json"
+    heartbeat_stop = threading.Event()
+    effective_config_version = _configuration_digest(config.get("_config_path"))
+    config_load_error = None
+    def write_heartbeat():
+        _write_json(heartbeat, {"status": "online", "pid": __import__("os").getpid(),
+                                "heartbeat_at": iso_utc(_now()),
+                                "effective_config_version": effective_config_version,
+                                "config_load_error": config_load_error})
+    def heartbeat_loop():
+        while not heartbeat_stop.is_set():
+            write_heartbeat()
+            heartbeat_stop.wait(10)
+    heartbeat_thread = threading.Thread(target=heartbeat_loop, name="ci-runner-heartbeat", daemon=True)
+    heartbeat_thread.start()
     try:
+        _recover_running_requests(jobs_dir)
         while not stop.is_set():
-            now = _now()
-            results = _run_due_locked(config, None, random_value=None)
+            write_heartbeat()
+            config_path = config.get("_config_path")
+            if config_path:
+                try:
+                    from content_intelligence.config import load_config
+                    config = load_config(config_path)
+                    effective_config_version = _configuration_digest(config_path)
+                    config_load_error = None
+                except ConfigError:
+                    # Keep the last validated in-memory configuration active.
+                    config_load_error = "INVALID_CONFIG"
+            results = _run_due_locked(config, None, random_value=None, stop=stop)
+            if not stop.is_set():
+                results.extend(_run_queued_requests(config, stop=stop))
             if results:
                 continue
             poll = max(1, int(config.get("scheduler", {}).get("poll_seconds", 30)))
             stop.wait(poll)
         return 0
     finally:
+        heartbeat_stop.set()
+        heartbeat_thread.join(timeout=2)
+        _write_json(jobs_dir / "runner.json", {"status": "offline", "pid": None,
+                    "heartbeat_at": iso_utc(_now()), "effective_config_version": effective_config_version,
+                    "config_load_error": config_load_error})
         lock.close()
+
+
+def _configuration_digest(path: str | None) -> str | None:
+    if not path: return None
+    try: return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError: return None
+
+
+def _recover_running_requests(jobs_dir: Path) -> None:
+    requests = jobs_dir / "requests"
+    for path in requests.glob("*.json") if requests.exists() else []:
+        try: request = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError): continue
+        if request.get("status") == "running":
+            request.update({"status": "interrupted", "error_code": "PROCESS_INTERRUPTED", "finished_at": iso_utc(_now())})
+            _write_json(path, request)
+
+
+def _run_queued_requests(config: dict[str, Any], stop: threading.Event | None = None) -> list[dict[str, Any]]:
+    """Consume Web requests within the unique foreground runner's scheduler lock."""
+    root = resolve_data_root(config)
+    queue = root / "jobs" / "requests"
+    if not queue.exists(): return []
+    results = []
+    for request_path in sorted(queue.glob("*.json")):
+        if stop is not None and stop.is_set(): break
+        try: request = json.loads(request_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError): continue
+        if request.get("status") != "queued": continue
+        if not _runner_online(root):
+            continue
+        dataset = next((d for d in config["datasets"] if d["id"] == request.get("dataset")), None)
+        source_id = request.get("source_id")
+        if dataset is None:
+            request.update({"status": "failed", "error_code": "UNKNOWN_DATASET"})
+            _write_json(request_path, request); continue
+        sources = [s for s in dataset.get("sources", []) if not source_id or s["id"] == source_id]
+        if not sources:
+            request.update({"status": "failed", "error_code": "UNKNOWN_SOURCE"})
+            _write_json(request_path, request); continue
+        request.update({"status": "running", "started_at": iso_utc(_now())}); _write_json(request_path, request)
+        job_id = request["request_id"]
+        job_path = root / "jobs" / f"{job_id}.json"
+        if request.get("operation") == "export":
+            job = {"job_id": job_id, "dataset": dataset["id"], "status": "running",
+                   "queued_at": request.get("queued_at"), "started_at": request["started_at"], "operation": "export"}
+            _write_json(job_path, job)
+            try:
+                from content_intelligence.exports import publish_dataset_exports
+                generations = publish_dataset_exports(config, dataset["id"], request.get("formats"))
+                job.update({"status": "succeeded", "generations": generations})
+                request.update({"status": "succeeded", "generations": generations})
+            except Exception as exc:
+                code = str(getattr(exc, "code", "EXPORT_FAILED"))[:64]
+                job.update({"status": "failed", "error_codes": [code]})
+                request.update({"status": "failed", "error_code": code})
+            finished = iso_utc(_now()); job["finished_at"] = finished; request["finished_at"] = finished
+            _write_json(job_path, job); _write_json(request_path, request); results.append(job)
+            continue
+        job = {"job_id": job_id, "dataset": dataset["id"], "source_id": source_id,
+               "status": "running", "queued_at": request.get("queued_at"), "started_at": request["started_at"], "error_codes": []}
+        _write_json(job_path, job)
+        try:
+            scoped = {**config, "datasets": [{**dataset, "sources": sources}]}
+            result, code = collect_dataset(scoped, dataset["id"], job_id=job_id,
+                                           selected_source_ids={s["id"] for s in sources}, on_update=lambda update: _write_json(job_path, {**job, **update}))
+            job.update(result)
+            job["status"] = ("partial" if code and (job.get("inserted") or job.get("updated")) else "failed" if code else "succeeded")
+            request["status"] = job["status"]
+        except Exception as exc:
+            job.update({"status": "failed", "error_codes": [str(getattr(exc, "code", "RUN_FAILED"))[:64]]})
+            request.update({"status": "failed", "error_code": job["error_codes"][0]})
+        finished = iso_utc(_now()); job["finished_at"] = finished; request["finished_at"] = finished
+        _write_json(job_path, job); _write_json(request_path, request); results.append(job)
+    return results
+
+
+def _runner_online(root: Path) -> bool:
+    try:
+        data = json.loads((root / "jobs" / "runner.json").read_text(encoding="utf-8"))
+        heartbeat = datetime.fromisoformat(data["heartbeat_at"].replace("Z", "+00:00"))
+        return data.get("status") == "online" and (_now() - heartbeat).total_seconds() < 90
+    except (OSError, ValueError, KeyError): return False
 
 
 def list_jobs(config: dict[str, Any], dataset_id: str | None = None) -> list[dict[str, Any]]:
     jobs_dir = resolve_data_root(config) / "jobs"
     jobs = [job for _, job in _job_files(jobs_dir)]
+    existing_ids = {job.get("job_id") for job in jobs}
+    for path in (jobs_dir / "requests").glob("*.json") if (jobs_dir / "requests").exists() else []:
+        try:
+            request = json.loads(path.read_text(encoding="utf-8"))
+            if request.get("status") in {"queued", "running", "cancelled", "interrupted"} and request.get("request_id") not in existing_ids:
+                jobs.append({"job_id": request.get("request_id"), "dataset": request.get("dataset"),
+                             "source_id": request.get("source_id"), "operation": request.get("operation", "collect"),
+                             "status": request.get("status"), "queued_at": request.get("queued_at"),
+                             "started_at": request.get("started_at"), "delivery": request.get("delivery"),
+                             "runner_status": request.get("runner_status")})
+        except (OSError, ValueError): continue
     if dataset_id:
         jobs = [job for job in jobs if job.get("dataset") == dataset_id]
     return sorted(jobs, key=lambda job: job.get("queued_at", ""), reverse=True)
+
+
+def cancel_queued(config: dict[str, Any], job_id: str) -> bool:
+    if not job_id or len(job_id) > 80 or any(not (ch.isalnum() or ch in "-_.") for ch in job_id):
+        return False
+    path = resolve_data_root(config) / "jobs" / "requests" / f"{job_id}.json"
+    try: record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError): return False
+    if record.get("status") != "queued": return False
+    record.update({"status": "cancelled", "finished_at": iso_utc(_now())})
+    _write_json(path, record)
+    return True
 
 
 def schedule_status(config: dict[str, Any], dataset_id: str) -> dict[str, Any]:

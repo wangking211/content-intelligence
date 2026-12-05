@@ -1,0 +1,6 @@
+{
+  "files": ["src/content_intelligence/web_static/index.html"],
+  "insertBefore": "</body>",
+  "commentSyntax": "html",
+  "cspChecked": true
+}

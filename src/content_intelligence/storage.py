@@ -26,7 +26,8 @@ MAX_FILE_ASSET_BYTES = 25_000_000
 class Storage(Protocol):
     def put(self, dataset: str, item: dict[str, Any], asset_payloads: dict[str, Any] | None = None) -> str: ...
     def get(self, identity: str, revision: int | None = None) -> dict[str, Any] | None: ...
-    def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False) -> list[dict[str, Any]]: ...
+    def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False, offset: int = 0) -> list[dict[str, Any]]: ...
+    def count(self, dataset: str, item_type: str | None = None, history: bool = False) -> int: ...
     def checkpoint(self, source_id: str, value: str) -> None: ...
     def get_checkpoint(self, source_id: str) -> str | None: ...
     def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]: ...
@@ -164,13 +165,23 @@ class FileStorage:
                 return item
         return None
 
-    def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False) -> list[dict[str, Any]]:
+    def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False, offset: int = 0) -> list[dict[str, Any]]:
         if limit <= 0:
             raise ValueError("limit must be positive")
         base = self.root / "datasets" / dataset / "items"
         items = []
         if self.indexed:
             records = self._catalog()["datasets"].get(dataset, {})
+            if not history and item_type is None:
+                identities = sorted(records)[offset:offset + limit]
+                for identity in identities:
+                    record = records[identity]
+                    path = self._item_path(dataset, identity, record["revision"])
+                    if path.is_file():
+                        item = json.loads(path.read_text(encoding="utf-8"))
+                        item["last_seen"] = record.get("last_seen")
+                        items.append(item)
+                return items
             if history:
                 for path in base.glob("*/*/item.json"):
                     identity = path.parents[1].name
@@ -184,7 +195,7 @@ class FileStorage:
                     if item_type is None or item.get("type") == item_type:
                         items.append(item)
                 items.sort(key=lambda value: (value.get("id", ""), value.get("revision", 0)))
-                return items[:limit]
+                return items[offset:offset + limit]
             for identity, record in records.items():
                 path = self._item_path(dataset, identity, record["revision"])
                 if path.is_file():
@@ -193,7 +204,7 @@ class FileStorage:
                     if item_type is None or item.get("type") == item_type:
                         items.append(item)
             items.sort(key=lambda value: (value.get("id", ""), value.get("revision", 0)))
-            return items[:limit]
+            return items[offset:offset + limit]
         if base.exists():
             paths = base.glob("*/*/item.json") if history else base.glob("*/latest.json")
             for latest_path in paths:
@@ -210,7 +221,14 @@ class FileStorage:
                     if item_type is None or item.get("type") == item_type:
                         items.append(item)
         items.sort(key=lambda value: (value.get("id", ""), value.get("revision", 0)))
-        return items[:limit]
+        return items[offset:offset + limit]
+
+    def count(self, dataset: str, item_type: str | None = None, history: bool = False) -> int:
+        if self.indexed and item_type is None and not history:
+            return len(self._catalog()["datasets"].get(dataset, {}))
+        if not self.indexed and item_type is None and not history:
+            return sum(1 for _ in (self.root / "datasets" / dataset / "items").glob("*/latest.json"))
+        return len(self.query(dataset, item_type, 1_000_000, history))
 
     def checkpoint(self, source_id: str, value: str) -> None:
         path = self.root / "checkpoints" / f"{source_id}.json"
@@ -451,15 +469,21 @@ class SQLiteStorage:
             row = self.db.execute("SELECT payload,last_seen FROM items WHERE identity=? AND revision=?", (identity, revision)).fetchone()
         return {**json.loads(row[0]), "last_seen": row[1]} if row else None
 
-    def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False) -> list[dict[str, Any]]:
+    def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False, offset: int = 0) -> list[dict[str, Any]]:
         if limit <= 0:
             raise ValueError("limit must be positive")
         filter_type = " AND json_extract(i.payload,'$.type')=?" if item_type else ""
         params = (dataset, item_type, limit) if item_type else (dataset, limit)
         latest_filter = "" if history else "AND i.revision=(SELECT MAX(j.revision) FROM items j WHERE j.identity=i.identity)"
         rows = self.db.execute(f"""SELECT i.payload,i.last_seen FROM dataset_items d JOIN items i ON i.identity=d.identity
-            WHERE d.dataset=? {latest_filter} {filter_type} ORDER BY i.identity,i.revision LIMIT ?""", params).fetchall()
+            WHERE d.dataset=? {latest_filter} {filter_type} ORDER BY i.identity,i.revision LIMIT ? OFFSET ?""", (*params, offset)).fetchall()
         return [{**json.loads(row[0]), "last_seen": row[1]} for row in rows]
+
+    def count(self, dataset: str, item_type: str | None = None, history: bool = False) -> int:
+        filter_type = " AND json_extract(i.payload,'$.type')=?" if item_type else ""
+        params = (dataset, item_type) if item_type else (dataset,)
+        latest_filter = "" if history else "AND i.revision=(SELECT MAX(j.revision) FROM items j WHERE j.identity=i.identity)"
+        return int(self.db.execute(f"SELECT COUNT(*) FROM dataset_items d JOIN items i ON i.identity=d.identity WHERE d.dataset=? {latest_filter} {filter_type}", params).fetchone()[0])
 
     def checkpoint(self, source_id: str, value: str) -> None:
         with self.db:
@@ -554,8 +578,11 @@ class HybridStorage:
     def get(self, identity: str, revision: int | None = None) -> dict[str, Any] | None:
         return self.index.get(identity, revision)
 
-    def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False) -> list[dict[str, Any]]:
-        return self.index.query(dataset, item_type, limit, history)
+    def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False, offset: int = 0) -> list[dict[str, Any]]:
+        return self.index.query(dataset, item_type, limit, history, offset)
+
+    def count(self, dataset: str, item_type: str | None = None, history: bool = False) -> int:
+        return self.index.count(dataset, item_type, history)
 
     def checkpoint(self, source_id: str, value: str) -> None:
         self.index.checkpoint(source_id, value)

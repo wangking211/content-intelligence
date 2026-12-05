@@ -210,7 +210,8 @@ def _store_candidate(store, dataset_id: str, source: dict[str, Any], provider: A
                      "repository": "repository"}.get(source["type"], "article")
     item = {"schema_version": "1.0", "id": "pending", "revision": 1, "type": item_type,
             "title": candidate.title or source.get("title") or source["id"],
-            "source": {"provider": source["provider"], "platform": candidate.platform or source.get("platform") or urlsplit(source_url).hostname,
+            "source": {"provider": source["provider"], "source_id": source["id"],
+                       "platform": candidate.platform or source.get("platform") or urlsplit(source_url).hostname,
                        "external_id": candidate.external_id, "url": source_url,
                        "published_at": published_at, "author": candidate.author,
                        "publisher_url": source_url},
