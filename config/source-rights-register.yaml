@@ -1,0 +1,4 @@
+schema_version: "1.0"
+# No source has been approved for the CI-NEXT-010A pilot.
+# Add only operator-reviewed records; keep enabled false until the approval basis is documented.
+sources: []

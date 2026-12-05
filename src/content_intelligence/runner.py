@@ -481,8 +481,12 @@ def _run_queued_requests(config: dict[str, Any], stop: threading.Event | None = 
             job["status"] = ("partial" if code and (job.get("inserted") or job.get("updated")) else "failed" if code else "succeeded")
             request["status"] = job["status"]
         except Exception as exc:
-            job.update({"status": "failed", "error_codes": [str(getattr(exc, "code", "RUN_FAILED"))[:64]]})
-            request.update({"status": "failed", "error_code": job["error_codes"][0]})
+            error_code = str(getattr(exc, "code", "RUN_FAILED"))[:64]
+            # Keep operational diagnostics useful without persisting exception
+            # messages, which may contain URLs, response data, or credentials.
+            error_type = type(exc).__name__[:64]
+            job.update({"status": "failed", "error_codes": [error_code], "error_type": error_type})
+            request.update({"status": "failed", "error_code": error_code, "error_type": error_type})
         finished = iso_utc(_now()); job["finished_at"] = finished; request["finished_at"] = finished
         _write_json(job_path, job); _write_request(request_path, request); results.append(job)
         _update_runner_activity(root / "jobs", None, None)

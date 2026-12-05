@@ -126,6 +126,34 @@ def test_scheduled_writer_serializes_manual_collection_and_backup(tmp_path, monk
     assert Path(backup["archive"]).is_file()
 
 
+def test_queued_collection_records_redacted_exception_category(tmp_path, monkeypatch):
+    import content_intelligence.runner as runner
+
+    config = _config(tmp_path)
+    jobs_dir = tmp_path / "data" / "jobs"
+    jobs_dir.mkdir(parents=True)
+    request = enqueue_collection(config, "news", "feed", "redacted-diagnostic")
+    (jobs_dir / "runner.json").write_text(json.dumps({
+        "status": "online", "runner_id": "diagnostic-test",
+        "heartbeat_at": runner.iso_utc(datetime.now(timezone.utc))
+    }), encoding="utf-8")
+
+    def fail_collection(*_args, **_kwargs):
+        raise OSError("private response URL?token=must-not-be-persisted")
+
+    monkeypatch.setattr(runner, "collect_dataset", fail_collection)
+    jobs = runner._run_queued_requests(config)
+
+    request_path = jobs_dir / "requests" / f"{request['request_id']}.json"
+    request_state = json.loads(request_path.read_text(encoding="utf-8"))
+    job_state = json.loads((jobs_dir / f"{request_state['job_id']}.json").read_text(encoding="utf-8"))
+    serialized = json.dumps({"jobs": jobs, "request": request_state, "job": job_state})
+    assert request_state["status"] == job_state["status"] == "failed"
+    assert request_state["error_code"] == job_state["error_codes"][0] == "RUN_FAILED"
+    assert request_state["error_type"] == job_state["error_type"] == "OSError"
+    assert "must-not-be-persisted" not in serialized
+
+
 def test_kill_runner_during_feed_read_preserves_checkpoint_and_retry_is_idempotent(tmp_path):
     entered = threading.Event()
     entered_replay = threading.Event()
@@ -197,11 +225,17 @@ def test_kill_runner_during_feed_read_preserves_checkpoint_and_retry_is_idempote
         for path in jobs_dir.glob("*.json"):
             if path.name in {"schedule.json", "runner.json"}:
                 continue
-            try:
-                rows.append(json.loads(path.read_text(encoding="utf-8")))
-            except (OSError, ValueError):
-                # Job JSON is atomically replaced while the restarted Runner runs.
-                continue
+            deadline = time.monotonic() + 0.5
+            while True:
+                try:
+                    rows.append(json.loads(path.read_text(encoding="utf-8")))
+                    break
+                except (OSError, ValueError):
+                    # On Windows a reader can briefly collide with os.replace.
+                    # Retry a bounded time instead of omitting a live job snapshot.
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
         return rows
 
     runner_one = launch()
@@ -255,14 +289,25 @@ def test_kill_runner_during_feed_read_preserves_checkpoint_and_retry_is_idempote
                     entered_replay.is_set()):
                 break
             time.sleep(0.05)
+        # Re-read after the wait so a transient Windows replace race on the
+        # final polling iteration cannot turn a completed job into a false miss.
+        final_jobs = read_jobs(jobs_dir)
+        interrupted_job = next((job for job in final_jobs if job.get("job_id") == first_job_id), None)
+        completed_job = next((job for job in final_jobs if job.get("status") == "succeeded" and
+                              job.get("job_id") != first_job_id and not job.get("request_id")), None)
         assert interrupted_job and interrupted_job["status"] == "interrupted"
         assert completed_job and completed_job["status"] == "succeeded", {
-            "runner": read_jobs(jobs_dir),
+            "runner": final_jobs,
             "schedule": json.loads((jobs_dir / "schedule.json").read_text(encoding="utf-8")),
             "heartbeat": json.loads((jobs_dir / "runner.json").read_text(encoding="utf-8")),
             "request": json.loads((jobs_dir / "requests" / f"{manual_request['request_id']}.json").read_text(encoding="utf-8"))
         }
-        assert entered_replay.is_set(), "queued manual request did not run after the scheduled retry"
+        assert entered_replay.is_set(), {
+            "message": "queued manual request did not reach the feed after the scheduled retry",
+            "request": json.loads((jobs_dir / "requests" / f"{manual_request['request_id']}.json").read_text(encoding="utf-8")),
+            "runner": json.loads((jobs_dir / "runner.json").read_text(encoding="utf-8")),
+            "jobs": read_jobs(jobs_dir)
+        }
         reader = FileStorage(root, read_only=True)
         checkpoint_after_retry = json.loads(reader.get_checkpoint("news--feed"))
         reader.close()
@@ -273,9 +318,13 @@ def test_kill_runner_during_feed_read_preserves_checkpoint_and_retry_is_idempote
         completed_request = None
         while time.monotonic() < deadline:
             if request_path.is_file():
-                completed_request = json.loads(request_path.read_text(encoding="utf-8"))
-                if completed_request.get("status") == "succeeded":
-                    break
+                try:
+                    completed_request = json.loads(request_path.read_text(encoding="utf-8"))
+                    if completed_request.get("status") == "succeeded":
+                        break
+                except (OSError, ValueError):
+                    # Request state is also atomically replaced on Windows.
+                    pass
             time.sleep(0.05)
         assert completed_request and completed_request["status"] == "succeeded"
         assert request_count >= 3
