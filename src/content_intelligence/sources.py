@@ -189,50 +189,124 @@ class NativeRSSProvider:
         return {"provider": self.name, "version": self.version, "available": True,
                 "capabilities": ["rss", "atom", "conditional_get"]}
 
-    def discover(self, source: dict[str, Any], checkpoint: dict[str, str] | None = None,
-                 max_pages: int = 5) -> tuple[list[Candidate], dict[str, str], FetchResult]:
+    def discover(self, source: dict[str, Any], checkpoint: dict[str, Any] | None = None,
+                 max_pages: int = 5, max_candidates: int = 500) -> tuple[list[Candidate], dict[str, Any], FetchResult]:
         url = source["url"]
+        checkpoint = checkpoint or {}
+        retry_candidates = checkpoint.get("retry_candidates", [])
+        if retry_candidates:
+            if not isinstance(retry_candidates, list) or not all(isinstance(row, dict) for row in retry_candidates):
+                raise CollectionError("CHECKPOINT_INVALID", "feed retry candidate checkpoint is invalid")
+            try:
+                recovered = [Candidate(**row) for row in retry_candidates[:max(1, int(max_candidates))]]
+            except TypeError as exc:
+                raise CollectionError("CHECKPOINT_INVALID", "feed retry candidate checkpoint is invalid") from exc
+            next_checkpoint = {key: value for key, value in checkpoint.items()
+                               if key not in {"retry_candidates", "snapshot_changed"}}
+            remaining = retry_candidates[len(recovered):]
+            if remaining:
+                next_checkpoint["retry_candidates"] = remaining
+            return recovered, next_checkpoint, FetchResult("ok", url, _now(), 200)
+        continuation = checkpoint.get("continuation")
         headers = {}
-        if checkpoint:
+        prefetched = None
+        snapshot_changed = False
+        if not continuation:
             if checkpoint.get("etag"):
                 headers["If-None-Match"] = checkpoint["etag"]
             if checkpoint.get("last_modified"):
                 headers["If-Modified-Since"] = checkpoint["last_modified"]
+        elif checkpoint.get("etag") or checkpoint.get("last_modified"):
+            validation_headers = {}
+            if checkpoint.get("etag"):
+                validation_headers["If-None-Match"] = checkpoint["etag"]
+            if checkpoint.get("last_modified"):
+                validation_headers["If-Modified-Since"] = checkpoint["last_modified"]
+            validation = self.client.get(url, validation_headers)
+            if validation.status == "not_modified":
+                pass
+            elif validation.status == "ok":
+                continuation = None
+                prefetched = validation
+                snapshot_changed = True
+            else:
+                raise CollectionError(validation.error_code or "UNAVAILABLE",
+                                      validation.message or "feed snapshot validation failed",
+                                      _retry_after_seconds(validation.headers.get("retry-after")))
         candidates: list[Candidate] = []
-        next_url = url
+        next_url = continuation.get("url", url) if isinstance(continuation, dict) else url
+        page_offset = max(0, int(continuation.get("offset", 0))) if isinstance(continuation, dict) else 0
         latest = None
         first_headers = None
-        seen_pages: set[str] = set()
+        seen_pages: list[str] = list(continuation.get("seen_pages", [])[-32:]) if isinstance(continuation, dict) else []
+        pages_total = int(continuation.get("pages_total", 0)) if isinstance(continuation, dict) else 0
+        if page_offset:
+            seen_pages = [page for page in seen_pages if page != next_url]
+        snapshot_etag = continuation.get("snapshot_etag", "") if isinstance(continuation, dict) else ""
+        snapshot_last_modified = continuation.get("snapshot_last_modified", "") if isinstance(continuation, dict) else ""
         page_limit = max(1, min(max_pages, 10))
-        pagination_pending = False
+        candidate_limit = max(1, int(max_candidates))
+        pending: dict[str, Any] | None = None
         for page_number in range(page_limit):
             if next_url in seen_pages:
                 if latest:
                     latest.error_code = "PAGINATION_CYCLE"
                     latest.message = "feed pagination repeated a URL"
-                break
-            seen_pages.add(next_url)
-            latest = self.client.get(next_url, headers)
+                    return candidates, checkpoint, latest
+                raise CollectionError("PAGINATION_CYCLE", "feed pagination repeated a URL")
+            seen_pages.append(next_url)
+            pages_total += 1
+            if pages_total > 1000:
+                latest = FetchResult("http_error", next_url, _now(), error_code="PAGINATION_LIMIT",
+                                     message="feed exceeded the 1000-page continuation safety cap")
+                return candidates, checkpoint, latest
+            if page_number == 0 and prefetched is not None:
+                latest = prefetched
+                prefetched = None
+            else:
+                latest = self.client.get(next_url, headers if page_number == 0 and not continuation else {})
             if first_headers is None:
                 first_headers = latest.headers
             if latest.status == "not_modified":
-                return [], checkpoint or {}, latest
+                return [], checkpoint, latest
             if latest.status != "ok":
                 raise CollectionError(latest.error_code or "UNAVAILABLE", latest.message or "feed request failed",
                                       _retry_after_seconds(latest.headers.get("retry-after")))
             page_items, next_link = _parse_feed(latest.body, next_url)
-            candidates.extend(page_items)
+            if not snapshot_etag:
+                snapshot_etag = (latest.headers.get("etag") if next_url == url else "") or ""
+                snapshot_last_modified = (latest.headers.get("last-modified") if next_url == url else "") or ""
+            available_items = page_items[page_offset:]
+            take = max(0, candidate_limit - len(candidates))
+            candidates.extend(available_items[:take])
+            if len(available_items) > take:
+                pending = {"url": next_url, "offset": page_offset + take,
+                           "seen_pages": seen_pages[-32:], "pages_total": pages_total, "snapshot_etag": snapshot_etag,
+                           "snapshot_last_modified": snapshot_last_modified}
+                break
+            page_offset = 0
             if not next_link:
+                break
+            if len(candidates) >= candidate_limit:
+                pending = {"url": next_link, "offset": 0,
+                           "seen_pages": seen_pages[-32:], "pages_total": pages_total, "snapshot_etag": snapshot_etag,
+                           "snapshot_last_modified": snapshot_last_modified}
                 break
             next_url = next_link
             headers = {}
-            pagination_pending = page_number == page_limit - 1
-        if pagination_pending and latest:
-            latest.error_code = "PAGINATION_LIMIT"
-            latest.message = "feed pagination reached the configured page limit"
+            if page_number == page_limit - 1:
+                pending = {"url": next_url, "offset": 0,
+                           "seen_pages": seen_pages[-32:], "pages_total": pages_total, "snapshot_etag": snapshot_etag,
+                           "snapshot_last_modified": snapshot_last_modified}
+        if pending and latest:
+            latest.message = "feed continuation saved for the next collection run"
         assert latest is not None
-        new_cursor = {"etag": (first_headers or {}).get("etag", ""),
-                      "last_modified": (first_headers or {}).get("last-modified", "")}
+        new_cursor = {"etag": snapshot_etag or (first_headers or {}).get("etag", ""),
+                      "last_modified": snapshot_last_modified or (first_headers or {}).get("last-modified", "")}
+        if pending:
+            new_cursor["continuation"] = pending
+        if snapshot_changed:
+            new_cursor["snapshot_changed"] = True
         return candidates, new_cursor, latest
 
     def fetch(self, candidate: Candidate, policy: dict[str, Any] | None = None) -> FetchResult:

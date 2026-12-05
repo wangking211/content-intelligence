@@ -7,6 +7,7 @@ import tempfile
 import os
 import time
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -67,17 +68,26 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                     store.checkpoint(checkpoint_key, "{}")
                 checkpoint_text = store.get_checkpoint(checkpoint_key)
                 checkpoint = json.loads(checkpoint_text) if checkpoint_text else None
-                candidates, cursor, feed_result = provider.discover(source, checkpoint)
+                discovery_failed = False
+                if provider_name in {"native_rss", "rsshub"}:
+                    candidates, cursor, feed_result = provider.discover(
+                        source, checkpoint, max_candidates=source_count_limit)
+                else:
+                    candidates, cursor, feed_result = provider.discover(source, checkpoint)
                 if len(candidates) > source_count_limit:
                     candidates = candidates[:source_count_limit]
                     budget_hit = True
+                    candidate_list_truncated = True
                 else:
                     budget_hit = False
+                    candidate_list_truncated = False
                 job["discovered"] += len(candidates)
                 failed_before = job["failed"]
-                for candidate in candidates:
+                candidate_retries = []
+                for candidate_index, candidate in enumerate(candidates):
                     if time.monotonic() - started >= total_budget:
                         budget_hit = True
+                        candidate_retries.extend(asdict(item) for item in candidates[candidate_index:])
                         break
                     try:
                         stored = _store_candidate(store, dataset_id, source, provider, candidate, policy, job)
@@ -93,7 +103,10 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                         stored = False
                     if not stored:
                         stats_code = 1
+                        if provider_name in {"native_rss", "rsshub"}:
+                            candidate_retries.append(asdict(candidate))
                 if feed_result and feed_result.error_code:
+                    discovery_failed = True
                     job["failed"] += 1
                     job["error_codes"].append(feed_result.error_code)
                     retry_after = _retry_after_seconds(feed_result.headers.get("retry-after"))
@@ -105,11 +118,25 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                     job["error_codes"].append("COLLECTION_BUDGET_EXCEEDED")
                     stats_code = 1
                 source_failed = job["failed"] > failed_before
-                if cursor and not source_failed:
+                can_advance = not discovery_failed and not candidate_list_truncated
+                if can_advance and (cursor or candidate_retries):
+                    if candidate_retries and provider_name in {"native_rss", "rsshub"}:
+                        cursor = {**(cursor or {}),
+                                  "retry_candidates": candidate_retries + (cursor or {}).get("retry_candidates", [])}
+                    encoded_cursor = json.dumps(cursor, sort_keys=True)
+                    if len(encoded_cursor.encode("utf-8")) > 2_000_000:
+                        job["failed"] += 1
+                        job["error_codes"].append("CHECKPOINT_TOO_LARGE")
+                        stats_code = 1
+                    else:
+                        store.checkpoint(checkpoint_key, encoded_cursor)
+                elif cursor and not source_failed:
                     store.checkpoint(checkpoint_key, json.dumps(cursor, sort_keys=True))
                 job.setdefault("source_results", []).append({"source_id": source["id"],
                     "http_status": feed_result.status_code if feed_result else None,
                     "discovered": len(candidates), "failed": job["failed"] - failed_before,
+                    "continuation_pending": bool(cursor and (cursor.get("continuation") or cursor.get("retry_candidates"))),
+                    "snapshot_changed": bool(cursor and cursor.get("snapshot_changed")),
                     "status": "partial" if source_failed else "ok"})
                 persist_job()
             except CollectionError as exc:

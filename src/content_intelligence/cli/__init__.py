@@ -84,6 +84,18 @@ def _parser() -> argparse.ArgumentParser:
     restore = sub.add_parser("restore", help="validate and restore a backup to a new directory")
     restore.add_argument("--archive", required=True)
     restore.add_argument("--target", required=True)
+    catalog = sub.add_parser("catalog", help="inspect or import packaged source recommendations")
+    catalog_commands = catalog.add_subparsers(dest="catalog_command", required=True)
+    catalog_list = catalog_commands.add_parser("list", help="list recommended source templates")
+    catalog_list.add_argument("--config", default="config.yaml")
+    catalog_list.add_argument("--category", choices=("news", "research", "video", "podcast", "open_source", "enterprise_blog"))
+    catalog_list.add_argument("--provider")
+    catalog_list.add_argument("--availability", choices=("ready", "needs_configuration", "installed"))
+    catalog_list.add_argument("--json", action="store_true")
+    catalog_add = catalog_commands.add_parser("add", help="add source templates to a dataset (disabled by default)")
+    catalog_add.add_argument("--config", default="config.yaml")
+    catalog_add.add_argument("--template", action="append", required=True, dest="templates")
+    catalog_add.add_argument("--dataset", required=True)
     cleanup = sub.add_parser("cleanup-assets", help="list or quarantine unreferenced local asset files")
     cleanup.add_argument("--config", default="config.yaml")
     cleanup.add_argument("--apply", action="store_true", help="move listed files into quarantine; default is dry-run")
@@ -174,6 +186,27 @@ def _run_action(args) -> int:
         if args.command == "restore":
             from content_intelligence.backup import restore_backup
             print(json.dumps(restore_backup(args.archive, args.target), ensure_ascii=False))
+            return 0
+        if args.command == "catalog":
+            from content_intelligence.source_catalog import CatalogError, add_templates, catalog_view
+            if args.catalog_command == "list":
+                catalog_config = load_config(args.config) if Path(args.config).expanduser().is_file() else {"datasets": []}
+                view = catalog_view(catalog_config, category=args.category, provider=args.provider,
+                                    availability=args.availability)
+                if args.json:
+                    print(json.dumps(view, ensure_ascii=False, indent=2))
+                else:
+                    for item in view["items"]:
+                        print(f"{item['template_id']}\t{item['category']}\t{item['availability']}\t{item['title']}")
+                return 0
+            from content_intelligence.services import config_etag
+            try:
+                result = add_templates(args.config, args.dataset, args.templates, config_etag(args.config))
+            except CatalogError as exc:
+                print(json.dumps({"added": [], "skipped": [], "conflicts": exc.conflicts,
+                                  "errors": [str(exc)], "saved_etag": None}, ensure_ascii=False), file=sys.stderr)
+                return 2
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         config = load_config(args.config)
         if args.command == "cleanup-assets":

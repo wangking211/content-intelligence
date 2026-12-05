@@ -21,12 +21,15 @@ from content_intelligence.storage import StorageError, _SingleWriter, open_stora
 def query_items(config: dict[str, Any], dataset: str, *, limit: int = 50, offset: int = 0,
                 item_type: str | None = None, history: bool = False,
                 source_id: str | None = None, rights: str | None = None,
-                status: str | None = None, keyword: str | None = None) -> dict[str, Any]:
+                status: str | None = None, keyword: str | None = None,
+                sort_by: str | None = None) -> dict[str, Any]:
     if not 1 <= limit <= 1_000_000 or offset < 0:
         raise ValueError("limit must be 1..1000000 and offset must be non-negative")
+    if sort_by not in {None, "published_at", "fetched_at"}:
+        raise ValueError("sort_by must be published_at or fetched_at")
     store = _open(config)
     try:
-        if not any((source_id, rights, status, keyword)):
+        if not any((source_id, rights, status, keyword)) and sort_by is None:
             return {"items": store.query(dataset, item_type, limit, history, offset),
                     "total": store.count(dataset, item_type, history), "limit": limit, "offset": offset}
         def matches(row):
@@ -35,6 +38,7 @@ def query_items(config: dict[str, Any], dataset: str, *, limit: int = 50, offset
                     and (not status or row.get("status") == status)
                     and (not keyword or keyword.casefold() in (str(row.get("title", "")) + " " + str(row.get("metadata", {}).get("summary", ""))).casefold()))
         filtered = []
+        sortable = [] if sort_by else None
         total = 0
         scan_offset = 0
         chunk_size = 500
@@ -43,10 +47,20 @@ def query_items(config: dict[str, Any], dataset: str, *, limit: int = 50, offset
             if not rows: break
             for row in rows:
                 if matches(row):
-                    if offset <= total < offset + limit: filtered.append(row)
+                    if sortable is not None:
+                        sortable.append(row)
+                    elif offset <= total < offset + limit:
+                        filtered.append(row)
                     total += 1
             scan_offset += len(rows)
             if len(rows) < chunk_size: break
+        if sortable is not None:
+            def sort_key(row):
+                value = (row.get("source", {}).get("published_at") if sort_by == "published_at"
+                         else row.get("fetched_at"))
+                return (value is not None, str(value or ""), str(row.get("id", "")), int(row.get("revision", 0)))
+            sortable.sort(key=sort_key, reverse=True)
+            filtered = sortable[offset:offset + limit]
         return {"items": filtered, "total": total, "limit": limit, "offset": offset}
     finally:
         store.close()

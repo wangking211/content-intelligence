@@ -38,7 +38,7 @@ class RSSHubProvider:
         return {"provider": self.name, "available": result.status == "ok", "status_code": result.status_code}
 
     def discover(self, source: dict[str, Any], checkpoint: dict[str, str] | None = None,
-                 max_pages: int = 1) -> tuple[list[Candidate], dict[str, str], FetchResult]:
+                 max_pages: int = 1, max_candidates: int = 500) -> tuple[list[Candidate], dict[str, str], FetchResult]:
         route = source.get("route")
         if route not in self.settings.get("allowed_routes", []):
             raise CollectionError("POLICY_DENIED", "RSSHub route is not explicitly allowed")
@@ -54,7 +54,7 @@ class RSSHubProvider:
             headers["Authorization"] = f"Bearer {token}"
         source_copy = {**source, "url": feed_url}
         provider = NativeRSSProvider(self.client)
-        candidates, cursor, result = provider.discover(source_copy, checkpoint, self.max_pages)
+        candidates, cursor, result = provider.discover(source_copy, checkpoint, self.max_pages, max_candidates)
         return candidates, cursor, result
 
     def fetch(self, candidate: Candidate, policy: dict[str, Any] | None = None):

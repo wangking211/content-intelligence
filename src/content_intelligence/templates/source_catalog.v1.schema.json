@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://content-intelligence.invalid/schemas/source-catalog.v1.schema.json",
+  "type": "object",
+  "required": ["schema_version", "catalog_version", "templates"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "catalog_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "templates": {
+      "type": "array", "minItems": 6,
+      "items": {
+        "type": "object",
+        "required": ["template_id", "version", "title", "category", "provider", "source_type", "source_url", "documentation_url", "checked_at", "recommended_interval_seconds", "required_capabilities", "rights_status", "status", "notes"],
+        "properties": {
+          "template_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"},
+          "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 160},
+          "category": {"enum": ["news", "research", "video", "podcast", "open_source", "enterprise_blog"]},
+          "provider": {"enum": ["native_rss", "http", "agent_reach", "yt_dlp"]},
+          "source_type": {"enum": ["rss", "atom", "feed", "webpage", "video", "audio", "repository"]},
+          "source_url": {"type": ["string", "null"], "format": "uri"},
+          "documentation_url": {"type": "string", "format": "uri"},
+          "checked_at": {"type": ["string", "null"], "format": "date"},
+          "recommended_interval_seconds": {"type": "integer", "minimum": 60},
+          "required_capabilities": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "rights_status": {"const": "unknown"},
+          "status": {"enum": ["candidate", "verified", "retired"]},
+          "notes": {"type": "string", "maxLength": 500},
+          "item_type": {"enum": ["article", "webpage", "video", "audio", "repository", "document"]}
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

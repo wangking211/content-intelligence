@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from content_intelligence.config import ConfigError, load_config, resolve_data_root
 from content_intelligence.services import (RetryCooldown, config_etag, enqueue_collection, enqueue_export,
     jobs_page as query_jobs_page, list_exports, overview, providers, query_items, retry_job, save_config)
+from content_intelligence.source_catalog import CatalogError, add_templates, catalog_view
 from content_intelligence.storage import open_storage
 
 MAX_BODY = 256_000
@@ -134,6 +135,36 @@ def create_app(config_path: str | Path) -> FastAPI:
                 result.append({"dataset": d["id"], **_redact(s)})
         return JSONResponse({"items": result, "etag": config_etag(config_file)}, headers={"ETag": config_etag(config_file)})
 
+    @app.get("/api/v1/catalog")
+    def get_catalog(category: str | None = None, provider: str | None = None,
+                    availability: str | None = None):
+        try:
+            result = catalog_view(cfg(), category=category, provider=provider, availability=availability)
+        except CatalogError as exc:
+            raise HTTPException(500, "CATALOG_INVALID") from exc
+        etag = config_etag(config_file)
+        result["etag"] = etag
+        return JSONResponse(result, headers={"ETag": etag})
+
+    @app.post("/api/v1/catalog/import")
+    async def import_catalog(request: Request, if_match: str | None = Header(default=None)):
+        body = await json_body(request)
+        _match_etag(config_file, if_match)
+        dataset_id = body.get("dataset")
+        template_ids = body.get("template_ids")
+        if not isinstance(dataset_id, str) or not isinstance(template_ids, list) or not template_ids or not all(isinstance(item, str) for item in template_ids):
+            raise HTTPException(422, "dataset and template_ids are required")
+        try:
+            result = add_templates(str(config_file), dataset_id, template_ids, if_match.strip('"'))
+        except CatalogError as exc:
+            code = str(exc).split(":", 1)[0]
+            status = 409 if code in {"IMPORT_CONFLICT", "CONFIG_VERSION_CONFLICT"} else 422
+            if exc.conflicts:
+                return JSONResponse({"added": [], "skipped": [], "conflicts": exc.conflicts,
+                                     "errors": [], "saved_etag": None}, status_code=status)
+            raise HTTPException(status, code) from exc
+        return JSONResponse(result, headers={"ETag": result["saved_etag"]})
+
     @app.post("/api/v1/sources")
     async def add_source(request: Request, if_match: str | None = Header(default=None)):
         body = await json_body(request); c = cfg()
@@ -149,6 +180,7 @@ def create_app(config_path: str | Path) -> FastAPI:
         body = await json_body(request); c = cfg(); _match_etag(config_file, if_match)
         item = next((s for d in c["datasets"] if d["id"] == dataset for s in d.get("sources", []) if s["id"] == source_id), None)
         if item is None: raise HTTPException(404, "source not found")
+        if "id" in body and body["id"] != source_id: raise HTTPException(422, "source ID is immutable")
         item.update(body)
         return _save(c, if_match.strip('"'))
 
@@ -184,8 +216,8 @@ def create_app(config_path: str | Path) -> FastAPI:
     @app.get("/api/v1/items")
     def items(dataset: str, limit: int = 50, offset: int = 0, type: str | None = None,
               source: str | None = None, rights: str | None = None, status: str | None = None,
-              keyword: str | None = None):
-        try: return query_items(cfg(), dataset, limit=limit, offset=offset, item_type=type, source_id=source, rights=rights, status=status, keyword=keyword)
+              keyword: str | None = None, sort_by: str | None = None):
+        try: return query_items(cfg(), dataset, limit=limit, offset=offset, item_type=type, source_id=source, rights=rights, status=status, keyword=keyword, sort_by=sort_by)
         except ValueError as exc: raise HTTPException(422, str(exc)) from exc
 
     @app.get("/api/v1/items/{identity}")
@@ -201,6 +233,38 @@ def create_app(config_path: str | Path) -> FastAPI:
             safe["datasets"] = [d["id"] for d in cfg()["datasets"]
                                 if any(item.get("id") == identity for item in store.query(d["id"], limit=100_000, history=True))]
             return safe
+        finally: store.close()
+
+    @app.get("/api/v1/items/{identity}/preview")
+    def item_preview(identity: str, dataset: str, revision: int):
+        config = cfg(); store = _store(config)
+        try:
+            row = store.get(identity, revision)
+            belongs = row and any(item.get("id") == identity for item in store.query(dataset, limit=100_000, history=True))
+            if not belongs: raise HTTPException(404, "item not found")
+            if row.get("rights", {}).get("status") != "permitted":
+                raise HTTPException(403, "content preview is not authorized")
+            content = row.get("content_text")
+            kind = "text"
+            if content is None:
+                content = None
+                for asset_desc in row.get("assets", []):
+                    mime = str(asset_desc.get("mime", "")).lower()
+                    if asset_desc.get("rights_status") != "permitted" or not (mime.startswith("text/") or "subtitle" in str(asset_desc.get("type", "")).lower()):
+                        continue
+                    root = resolve_data_root(config).resolve(); path = (root / asset_desc.get("path", "")).resolve()
+                    if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size > 1_000_000:
+                        continue
+                    payload = path.read_bytes()
+                    if hashlib.sha256(payload).hexdigest() != asset_desc.get("sha256"):
+                        raise HTTPException(409, "asset integrity check failed")
+                    content = payload.decode("utf-8", errors="strict")
+                    kind = "subtitle"
+                    break
+            if not isinstance(content, str): raise HTTPException(404, "no readable text or subtitle asset")
+            return {"kind": kind, "text": content[:1_000_000]}
+        except UnicodeDecodeError as exc:
+            raise HTTPException(422, "asset is not valid UTF-8 text") from exc
         finally: store.close()
 
     @app.get("/api/v1/items/{identity}/assets/{asset_id}")

@@ -33,7 +33,7 @@ def main() -> None:
             run([str(ci), "--version"])
             run([str(ci), "init", "--config", str(root / f"{mode}.yaml")])
             run([str(ci), "doctor", "--config", str(root / f"{mode}.yaml"), "--json"])
-            run([str(python), "-c", "from importlib.resources import files; p=files('content_intelligence'); assert p.joinpath('web_static/index.html').is_file(); assert p.joinpath('schemas/change-event.schema.json').is_file()"])
+            run([str(python), "-c", "from importlib.resources import files; p=files('content_intelligence'); assert p.joinpath('web_static/index.html').is_file(); assert p.joinpath('schemas/change-event.schema.json').is_file(); assert p.joinpath('templates/source_catalog.v1.json').is_file(); assert p.joinpath('templates/source_catalog.v1.schema.json').is_file()"])
             if mode == "web":
                 run([str(python), "-c", "import fastapi,uvicorn; from content_intelligence.web import create_app"])
     print("base and Web wheel installs passed")
