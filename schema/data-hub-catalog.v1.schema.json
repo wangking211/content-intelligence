@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://content-intelligence.invalid/schemas/data-hub-catalog.v1.schema.json",
+  "type": "object",
+  "required": ["schema_version", "generation", "created_at", "store_id", "datasets"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "generation": {"type": "string", "minLength": 1},
+    "created_at": {"type": "string", "format": "date-time"},
+    "store_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+    "rights_register_sha256": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+    "changes": {"type": ["object", "null"]},
+    "datasets": {"type": "array", "items": {"type": "object", "required": ["dataset_id", "schema_version", "generation", "coverage", "formats", "artifacts", "manifests"], "properties": {"dataset_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"}, "schema_version": {"const": "1.0"}, "generation": {"type": "string"}, "created_at": {"type": "string", "format": "date-time"}, "mode": {"enum": ["file", "sqlite", "hybrid"]}, "formats": {"type": "array", "uniqueItems": true, "items": {"enum": ["jsonl", "markdown", "sqlite"]}}, "coverage": {"type": "object"}, "artifacts": {"type": "array", "items": {"type": "object", "required": ["relative_path", "sha256", "size_bytes"], "properties": {"relative_path": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"}, "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "size_bytes": {"type": "integer", "minimum": 0}}, "additionalProperties": false}}, "manifests": {"type": "array", "items": {"type": "object", "required": ["format", "generation", "manifest_relative_path", "manifest_sha256", "manifest_size_bytes"], "properties": {"format": {"enum": ["jsonl", "markdown", "sqlite"]}, "generation": {"type": "string"}, "manifest_relative_path": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"}, "manifest_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "manifest_size_bytes": {"type": "integer", "minimum": 0}}, "additionalProperties": false}}}, "additionalProperties": true}}
+  },
+  "additionalProperties": false
+}

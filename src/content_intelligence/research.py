@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from content_intelligence.content_item import canonicalize_url
 from content_intelligence.config import resolve_data_root
-from content_intelligence.storage import _SingleWriter, StorageError, open_storage
+from content_intelligence.storage import StorageError, _SingleWriter, open_storage, stable_store_id
 
 _RULE_KEYS = {"id", "version", "dataset_ids", "include_terms", "exclude_terms", "source_types",
               "language", "time_window_days", "enabled"}
@@ -95,23 +95,10 @@ def _hash(value: bytes) -> str:
 
 
 def _store_identity(root: Path) -> str:
-    root.mkdir(parents=True, exist_ok=True)
-    path = root / ".research-store-id"
     try:
-        lock = _SingleWriter(root / ".research-store-id.lock")
+        return stable_store_id(root)
     except StorageError as exc:
-        raise ResearchError("cannot establish stable store identity while another writer is active") from exc
-    try:
-        if path.is_file():
-            value = path.read_text(encoding="ascii").strip()
-            if re.fullmatch(r"[0-9a-f]{32}", value):
-                return value
-            raise ResearchError("store identity is corrupt")
-        value = uuid.uuid4().hex
-        _atomic_bytes(path, (value + "\n").encode("ascii"))
-        return value
-    finally:
-        lock.close()
+        raise ResearchError(str(exc)) from exc
 
 
 def _verified_artifacts(topic_dir: Path, manifest: Any) -> dict[str, bytes]:

@@ -36,6 +36,8 @@ Native providers support RSS 2.0, Atom, and HTTP(S) webpages. Private, loopback,
 
 `content_intelligence.content_item.validate_content_item(item, asset_root=...)` validates schema, timestamp/URL rules, safe asset paths, and optional asset hashes/sizes. Semantic hashes omit fetch time, provider, revision, and storage path. `content_intelligence.storage.open_storage(mode, root, sqlite_path)` supports `file`, `sqlite`, and `hybrid`; one writer is enforced with process-released OS locks. SQLite is authoritative for Hybrid revisions and memberships. Reads default to latest committed items; history is explicit.
 
+The detached Data Hub adds a catalog, immutable CDC segments, integrity-checked standard-library readers, and consumer-owned transactional cursors over those existing exports/outbox. See [`docs/data-hub.md`](docs/data-hub.md) for publishing, snapshot reconciliation, rights modes, and independent-consumer examples.
+
 Exports publish immutable format-specific generations and a manifest pointer. Permitted text/subtitles are stored as separately hashed content assets; unknown/restricted feed descriptions are not saved as summaries. File and Hybrid assets are atomically streamed under revision-scoped paths (25 MB default cap); SQLite-only assets are capped at 1 MiB. Hybrid externalizes larger files. Rights downgrades detach older protected asset references and quarantine unreferenced files. `examples/read_exports.py` reads JSONL or SQLite snapshots using only Python's standard library and verifies assets; it does not import this package.
 
 ## Scope

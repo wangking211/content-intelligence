@@ -144,6 +144,14 @@ def validate_config(data: dict[str, Any]) -> None:
     if "formats" in exports and (not isinstance(exports["formats"], list) or not exports["formats"]
                                   or set(exports["formats"]) - {"jsonl", "markdown", "sqlite"}):
         raise ConfigError("exports.formats must be a non-empty list of jsonl, markdown, sqlite")
+    rights_governance = data.get("rights_governance", {})
+    if not isinstance(rights_governance, dict) or set(rights_governance) - {"mode", "register", "max_terms_age_days"}:
+        raise ConfigError("rights_governance supports mode, register, and max_terms_age_days")
+    if rights_governance.get("mode", "compatibility") not in {"compatibility", "strict"}:
+        raise ConfigError("rights_governance.mode must be compatibility or strict")
+    if "register" in rights_governance and (not isinstance(rights_governance["register"], str) or not rights_governance["register"].strip()):
+        raise ConfigError("rights_governance.register must be a non-empty path")
+    _positive_int(rights_governance.get("max_terms_age_days", 365), "rights_governance.max_terms_age_days")
     for key in ("respect_source_permissions", "allow_fulltext_when_permitted"):
         if key in policy and not isinstance(policy[key], bool):
             raise ConfigError(f"policy.{key} must be boolean")
@@ -179,6 +187,8 @@ def validate_config(data: dict[str, Any]) -> None:
                 if field not in source:
                     raise ConfigError(f"{source_where}.{field} is required")
             _validate_slug(source["id"], f"{source_where}.id")
+            if "rights_source_id" in source:
+                _validate_slug(source["rights_source_id"], f"{source_where}.rights_source_id")
             if source["id"] in source_ids:
                 raise ConfigError(f"duplicate {source_where}.id: {source['id']}")
             source_ids.add(source["id"])

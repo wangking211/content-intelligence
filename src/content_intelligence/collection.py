@@ -18,6 +18,7 @@ from content_intelligence.content_item import normalize_utc_timestamp, validate_
 from content_intelligence.optional_providers import ProviderRegistry
 from content_intelligence.sources import Candidate, CollectionError, _retry_after_seconds
 from content_intelligence.storage import StorageError, open_storage
+from content_intelligence.source_rights import RightsGateError, approved_source
 
 
 def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | None = None,
@@ -58,6 +59,12 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                 persist_job()
                 continue
             try:
+                approval = approved_source(config, source)
+                if approval is not None:
+                    source = dict(source)
+                    source["rights_status"] = "permitted" if approval["body_allowed"] else "restricted"
+                    source["permission_basis"] = approval["permission_basis"] if approval["body_allowed"] else None
+                    source["redistribute_allowed"] = approval["redistribute_allowed"]
                 job["source_id"] = source["id"]
                 persist_job()
                 provider_settings = {**config.get("providers", {}),
@@ -174,6 +181,12 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                 if exc.retry_after_seconds is not None:
                     job["retry_after_seconds"] = exc.retry_after_seconds
                 job.setdefault("source_results", []).append({"source_id": source["id"], "status": "failed", "error_code": exc.code})
+                persist_job()
+            except RightsGateError as exc:
+                job["failed"] += 1
+                stats_code = 1
+                job["error_codes"].append("RIGHTS_NOT_APPROVED")
+                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "blocked", "error_code": "RIGHTS_NOT_APPROVED", "reason": str(exc)})
                 persist_job()
     finally:
         store.close()

@@ -369,6 +369,23 @@ def create_app(config_path: str | Path) -> FastAPI:
         total = sum(1 for _ in manifest_dir.glob("*/manifest.*.json")) if manifest_dir.exists() else 0
         return {"items": items, "total": total, "limit": limit, "offset": offset}
 
+    @app.get("/api/v1/data-hub")
+    def data_hub_catalog():
+        path = resolve_data_root(cfg()) / "exports" / "catalog.json"
+        if not path.is_file():
+            return {"available": False, "datasets": [], "message": "尚未发布数据目录"}
+        if path.stat().st_size > 2_000_000:
+            raise HTTPException(409, "Data Hub catalog exceeds size limit")
+        try:
+            catalog = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "Data Hub catalog is invalid") from exc
+        if catalog.get("schema_version") != "1.0":
+            raise HTTPException(409, "unsupported Data Hub catalog")
+        return {"available": True, "generation": catalog.get("generation"),
+                "created_at": catalog.get("created_at"), "store_id": catalog.get("store_id"),
+                "changes": catalog.get("changes"), "datasets": catalog.get("datasets", [])}
+
     @app.post("/api/v1/exports")
     async def export(request: Request):
         body = await json_body(request)

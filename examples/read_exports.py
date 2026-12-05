@@ -1,45 +1,135 @@
-"""Read exported data using only Python's standard library (no CI package import)."""
+"""Read legacy exports or a copied Data Hub directory using only stdlib."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import sqlite3
 from pathlib import Path
 
+MAX_MANIFEST = 2_000_000
+
+
+def _safe_file(root: Path, relative: str, *, expected_hash: str, expected_size: int | None = None) -> Path:
+    rel = Path(relative)
+    candidate = (root / rel).resolve()
+    if rel.is_absolute() or ".." in rel.parts or not candidate.is_relative_to(root.resolve()):
+        raise ValueError("artifact path escapes the copied Data Hub directory")
+    if not candidate.is_file():
+        raise ValueError("Data Hub artifact is missing")
+    size = candidate.stat().st_size
+    if expected_size is not None and size != expected_size:
+        raise ValueError("Data Hub artifact size does not match its manifest")
+    digest = hashlib.sha256()
+    with candidate.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != expected_hash:
+        raise ValueError("Data Hub artifact hash does not match its manifest")
+    return candidate
+
+
+def read_hub(root: Path, dataset_id: str, fmt: str) -> dict:
+    root = root.expanduser().resolve()
+    catalog_path = root / "catalog.json"
+    if catalog_path.stat().st_size > MAX_MANIFEST:
+        raise ValueError("Data Hub catalog exceeds size limit")
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    if catalog.get("schema_version") != "1.0" or not isinstance(catalog.get("store_id"), str):
+        raise ValueError("unsupported Data Hub catalog")
+    dataset = next((item for item in catalog.get("datasets", []) if item.get("dataset_id") == dataset_id), None)
+    if dataset is None or fmt not in dataset.get("formats", []):
+        raise ValueError("dataset or format is not published in this Data Hub")
+    entry = next((item for item in dataset.get("manifests", []) if item.get("format") == fmt), None)
+    if entry is None:
+        raise ValueError("Data Hub manifest reference is missing")
+    manifest_path = _safe_file(root, entry["manifest_relative_path"],
+                               expected_hash=entry["manifest_sha256"],
+                               expected_size=entry["manifest_size_bytes"])
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if (manifest.get("schema_version") != "1.0" or manifest.get("store_id") != catalog["store_id"]
+            or manifest.get("dataset_id") != dataset_id or manifest.get("format") != fmt):
+        raise ValueError("dataset manifest binding is invalid")
+    artifact = _safe_file(manifest_path.parent, manifest["artifact"], expected_hash=manifest["sha256"],
+                          expected_size=manifest.get("size_bytes"))
+    # Manifest artifact paths are relative to their dataset directory.
+    if artifact.parent != manifest_path.parent.resolve():
+        raise ValueError("dataset artifact path is outside its dataset directory")
+    count = 0
+    types = {}
+    if fmt == "jsonl":
+        with artifact.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                count += 1
+                types[row.get("type", "unknown")] = types.get(row.get("type", "unknown"), 0) + 1
+    elif fmt == "sqlite":
+        with sqlite3.connect(f"file:{artifact.as_posix()}?mode=ro", uri=True) as db:
+            count = db.execute("SELECT COUNT(*) FROM v_content_items_v1").fetchone()[0]
+            for rights_status, size, digest, content in db.execute(
+                    "SELECT rights_status,size_bytes,sha256,content FROM v_content_assets_v1"):
+                if content is None:
+                    if rights_status == "permitted":
+                        raise ValueError("permitted asset bytes are missing")
+                    continue  # restricted/unknown metadata may legally omit bytes
+                if rights_status != "permitted" or len(content) != size or hashlib.sha256(content).hexdigest() != digest:
+                    raise ValueError("asset rights or integrity validation failed")
+    elif fmt == "markdown":
+        with artifact.open("r", encoding="utf-8") as stream:
+            count = sum(1 for line in stream if line.startswith("- ["))
+    return {"dataset_id": dataset_id, "format": fmt, "generation": dataset["generation"],
+            "high_water_mark": dataset.get("high_water_mark"), "snapshot_fingerprint": dataset.get("snapshot_fingerprint"),
+            "count": count, "content_types": types, "rights_scope": dataset.get("rights_scope", {}),
+            "artifact": str(artifact)}
+
 
 def main():
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--jsonl", type=Path)
-    group.add_argument("--sqlite", type=Path)
-    parser.add_argument("--asset-root", type=Path, help="base directory for file-mode asset paths")
+    group.add_argument("--jsonl", type=Path, help="legacy direct JSONL input")
+    group.add_argument("--sqlite", type=Path, help="legacy detached SQLite input")
+    group.add_argument("--hub-dir", type=Path, help="copied exports/ directory containing catalog.json")
+    parser.add_argument("--dataset")
+    parser.add_argument("--format", choices=("jsonl", "markdown", "sqlite"))
+    parser.add_argument("--asset-root", type=Path, help="base directory for legacy file-mode asset paths")
     args = parser.parse_args()
+    if args.hub_dir:
+        if not args.dataset or not args.format:
+            parser.error("--hub-dir requires --dataset and --format")
+        print(json.dumps(read_hub(args.hub_dir, args.dataset, args.format), ensure_ascii=False, indent=2))
+        return
     asset_checks = 0
+    count = 0
     if args.jsonl:
-        rows = [json.loads(line) for line in args.jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if args.asset_root:
-            for row in rows:
-                for asset in row.get("assets", []):
-                    path = (args.asset_root / asset["path"]).resolve()
-                    if not path.is_relative_to(args.asset_root.resolve()):
-                        raise ValueError("asset path escapes --asset-root")
-                    content = path.read_bytes()
-                    if len(content) != asset["size_bytes"] or hashlib.sha256(content).hexdigest() != asset["sha256"]:
-                        raise ValueError(f"asset integrity failed: {asset['path']}")
-                    asset_checks += 1
+        with args.jsonl.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                count += 1
+                if args.asset_root:
+                    for asset in row.get("assets", []):
+                        path = (args.asset_root / asset["path"]).resolve()
+                        if not path.is_relative_to(args.asset_root.resolve()):
+                            raise ValueError("asset path escapes --asset-root")
+                        content = path.read_bytes()
+                        if len(content) != asset["size_bytes"] or hashlib.sha256(content).hexdigest() != asset["sha256"]:
+                            raise ValueError(f"asset integrity failed: {asset['path']}")
+                        asset_checks += 1
     else:
         with sqlite3.connect(f"file:{args.sqlite.resolve().as_posix()}?mode=ro", uri=True) as db:
-            cursor = db.execute("SELECT id, revision, type, title, source_url FROM v_content_items_v1")
-            columns = [column[0] for column in cursor.description]
-            rows = [dict(zip(columns, row)) for row in cursor]
-            for path, size, digest, content in db.execute("SELECT path,size_bytes,sha256,content FROM v_content_assets_v1"):
-                if content is None or len(content) != size or hashlib.sha256(content).hexdigest() != digest:
-                    raise ValueError(f"asset integrity failed: {path}")
+            count = db.execute("SELECT COUNT(*) FROM v_content_items_v1").fetchone()[0]
+            for rights, path, size, digest, content in db.execute(
+                    "SELECT rights_status,path,size_bytes,sha256,content FROM v_content_assets_v1"):
+                if content is None and rights != "permitted":
+                    continue
+                if content is None or rights != "permitted" or len(content) != size or hashlib.sha256(content).hexdigest() != digest:
+                    raise ValueError(f"asset rights or integrity failed: {path}")
                 asset_checks += 1
-    print(json.dumps({"count": len(rows), "asset_checks": asset_checks,
-                      "items": [{"title": row["title"], "source_url": row.get("source_url") or row.get("source", {}).get("url"),
-                                 "type": row.get("type")} for row in rows]}, ensure_ascii=False, indent=2))
+    print(json.dumps({"count": count, "asset_checks": asset_checks}, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
     main()
-

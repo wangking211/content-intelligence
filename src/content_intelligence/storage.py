@@ -27,6 +27,36 @@ _DATASET_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _IDENTITY = re.compile(r"^[0-9a-f]{64}$")
 
 
+def stable_store_id(root: str | Path) -> str:
+    """Return the data-root identity shared by research and published exports."""
+    root = Path(root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / ".research-store-id"
+    try:
+        lock = _SingleWriter(root / ".research-store-id.lock")
+    except StorageError as exc:
+        raise StorageError("cannot establish stable store identity while another writer is active") from exc
+    try:
+        if path.is_file():
+            value = path.read_text(encoding="ascii").strip()
+            if re.fullmatch(r"[0-9a-f]{32}", value):
+                return value
+            raise StorageError("store identity is corrupt")
+        value = uuid.uuid4().hex
+        fd, temporary = tempfile.mkstemp(prefix=".store-id-", dir=root)
+        try:
+            with os.fdopen(fd, "w", encoding="ascii", newline="\n") as stream:
+                stream.write(value + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        return value
+    finally:
+        lock.close()
+
+
 def _validate_dataset_id(dataset: str) -> None:
     if not isinstance(dataset, str) or not _DATASET_ID.fullmatch(dataset):
         raise ValueError("dataset must be a safe lowercase identifier")
@@ -606,7 +636,8 @@ class SQLiteStorage:
                      "entity_id": "content", "revision": None, "dataset_id": None,
                      "payload": {"reason": "cursor_expired", "minimum_sequence": minimum,
                                  "high_water_mark": high_water}}
-            return {"events": [event], "high_water_mark": high_water, "next_cursor": high_water,
+            return {"events": [event], "high_water_mark": high_water, "minimum_sequence": minimum,
+                    "next_cursor": high_water,
                     "has_more": False, "resync_required": True}
         rows = self.db.execute("""SELECT sequence,schema_version,event_id,event_type,occurred_at,entity_type,
             entity_id,revision,dataset_id,payload_json FROM change_outbox WHERE sequence>? AND sequence<=?
@@ -623,7 +654,7 @@ class SQLiteStorage:
                            "entity_id": r[6], "revision": r[7], "dataset_id": r[8],
                            "payload": payload, "id": r[6], "operation": r[3],
                            "content": payload, "current_datasets": datasets})
-        return {"events": events, "high_water_mark": high_water,
+        return {"events": events, "high_water_mark": high_water, "minimum_sequence": minimum,
                 "next_cursor": events[-1]["sequence"] if events else after_sequence,
                 "has_more": has_more, "resync_required": False}
 

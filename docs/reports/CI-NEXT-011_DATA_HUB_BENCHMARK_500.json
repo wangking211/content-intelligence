@@ -1,0 +1,19 @@
+{
+  "synthetic": true,
+  "items": 500,
+  "events_cursor": 1000,
+  "segments": 1,
+  "consumer_cursor": 1000,
+  "wall_seconds": 59.882,
+  "cpu_seconds": 7.953,
+  "peak_traced_python_bytes": 5195835,
+  "producer_bytes": 3456933,
+  "copied_hub_bytes": 2350978,
+  "consumer_db_bytes": 475136,
+  "work_dir": "E:\\workSpace\\AIProject\\ai-platform\\products\\content-intelligence\\.tmp-benchmark",
+  "limitations": [
+    "synthetic local SQLite workload",
+    "tracemalloc excludes native SQLite allocations",
+    "not cross-machine or product integration acceptance"
+  ]
+}

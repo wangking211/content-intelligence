@@ -57,6 +57,7 @@ def _parser() -> argparse.ArgumentParser:
     changes.add_argument("--limit", type=int, default=100)
     changes.add_argument("--page", action="store_true", help="include high-water mark and resumable cursor metadata")
     changes.add_argument("--compact-before", type=int, help="operator-controlled retention cutoff; removes earlier events")
+    changes.add_argument("--publish-segment", action="store_true", help="publish one immutable detached CDC segment")
     changes.add_argument("--json", action="store_true")
     for name in ("query", "status", "export"):
         command = sub.add_parser(name)
@@ -68,7 +69,7 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--json", action="store_true")
             command.add_argument("--history", action="store_true")
         elif name == "export":
-            command.add_argument("--format", choices=("jsonl", "markdown"), required=True)
+            command.add_argument("--format", choices=("jsonl", "markdown", "sqlite"), required=True)
             command.add_argument("--history", action="store_true")
             command.add_argument("--force", action="store_true", help="publish a new export generation even when inputs are unchanged")
     serve = sub.add_parser("serve", help="start the optional local Web workbench")
@@ -401,7 +402,11 @@ def _run_action(args) -> int:
                 health = health_summary(config, args.dataset)
                 print(json.dumps({key: health[key] for key in ("dataset", "items", "sources")}, ensure_ascii=False))
             elif args.command == "changes":
-                if args.compact_before is not None:
+                if args.publish_segment:
+                    from content_intelligence.exports import publish_change_segment
+                    page = publish_change_segment(config, args.after, args.limit)
+                    print(json.dumps(page, ensure_ascii=False, indent=2))
+                elif args.compact_before is not None:
                     removed = store.compact_changes(args.compact_before)
                     print(json.dumps({"removed": removed, "resync_required_before": args.compact_before}, ensure_ascii=False))
                 else:

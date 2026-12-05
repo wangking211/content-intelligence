@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://content-intelligence.invalid/schemas/change-catalog.v1.schema.json",
+  "type": "object",
+  "required": ["schema_version", "store_id", "high_water_mark", "minimum_sequence", "segments"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "store_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+    "high_water_mark": {"type": "integer", "minimum": 0},
+    "minimum_sequence": {"type": "integer", "minimum": 1},
+    "segments": {"type": "array", "items": {"type": "object", "required": ["manifest_relative_path", "manifest_sha256", "manifest_size_bytes", "from_sequence_exclusive", "to_sequence_inclusive", "segment_id"], "properties": {"manifest_relative_path": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"}, "manifest_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "manifest_size_bytes": {"type": "integer", "minimum": 0}, "from_sequence_exclusive": {"type": "integer", "minimum": 0}, "to_sequence_inclusive": {"type": "integer", "minimum": 0}, "previous_segment_id": {"type": ["string", "null"]}, "segment_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}, "additionalProperties": false}}
+  },
+  "additionalProperties": false
+}

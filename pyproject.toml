@@ -26,3 +26,4 @@ testpaths = ["tests"]
 'src/content_intelligence/templates/config.example.yaml' = 'content_intelligence/templates/config.example.yaml'
 'src/content_intelligence/templates/source_catalog.v1.json' = 'content_intelligence/templates/source_catalog.v1.json'
 'src/content_intelligence/templates/source_catalog.v1.schema.json' = 'content_intelligence/templates/source_catalog.v1.schema.json'
+'schema/source-rights-register.v1.schema.json' = 'content_intelligence/schemas/source-rights-register.v1.schema.json'

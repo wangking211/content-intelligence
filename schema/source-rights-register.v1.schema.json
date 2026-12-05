@@ -31,12 +31,13 @@
         "allowed_operations": {
           "type": "array",
           "uniqueItems": true,
-          "items": {"enum": ["discover", "fetch_metadata", "store_metadata", "store_body", "quote", "redistribute"]}
+          "items": {"enum": ["discover", "fetch_metadata", "store_metadata", "fetch_body", "store_body", "quote", "redistribute"]}
         },
         "attribution_requirements": {"type": "string", "maxLength": 2000},
         "retention_policy": {"type": "string", "maxLength": 1000},
         "rate_limit_policy": {"type": "string", "maxLength": 1000},
         "terms_reviewed_at": {"type": ["string", "null"], "format": "date-time"},
+        "approval_expires_at": {"type": ["string", "null"], "format": "date-time"},
         "approval_reference": {"type": ["string", "null"], "maxLength": 500},
         "enabled": {"type": "boolean", "default": false}
       },

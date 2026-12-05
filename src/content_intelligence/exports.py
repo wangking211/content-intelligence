@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from content_intelligence.config import resolve_data_root
-from content_intelligence.storage import open_storage
+from content_intelligence.storage import StorageError, _SingleWriter, open_storage, stable_store_id
+
+_EXPORT_FORMATS = ("jsonl", "markdown", "sqlite")
 
 
 def _atomic_bytes(path: Path, body: bytes) -> None:
@@ -94,15 +96,294 @@ def _file_hash(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _rights_register_digest(config: dict[str, Any]) -> str | None:
+    governance = config.get("rights_governance", {})
+    if governance.get("mode", "compatibility") != "strict":
+        return None
+    path = Path(governance.get("register", "config/source-rights-register.yaml"))
+    if not path.is_absolute():
+        path = Path(config.get("_config_dir", ".")) / path
+    return _file_hash(path.resolve()) if path.is_file() else None
+
+
+def _coverage(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    published = sorted(str(row["source"]["published_at"]) for row in rows
+                       if row.get("source", {}).get("published_at"))
+    observed = sorted(str(row["fetched_at"]) for row in rows if row.get("fetched_at"))
+    return {"item_count": len(rows),
+            "published_at": {"from": published[0] if published else None,
+                             "to": published[-1] if published else None,
+                             "known_count": len(published)},
+            "observed_at": {"from": observed[0] if observed else None,
+                            "to": observed[-1] if observed else None,
+                            "known_count": len(observed)}}
+
+
+def _rights_scope(rows: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {"metadata_only_records": 0, "permitted_body_assets": 0,
+              "restricted_assets_metadata_only": 0, "unknown_rights_records": 0}
+    for row in rows:
+        rights = row.get("rights", {}).get("status", "unknown")
+        assets = row.get("assets", [])
+        counts["unknown_rights_records"] += rights == "unknown"
+        if not assets:
+            counts["metadata_only_records"] += 1
+        for asset in assets:
+            if asset.get("rights_status") == "permitted":
+                counts["permitted_body_assets"] += 1
+            else:
+                counts["restricted_assets_metadata_only"] += 1
+    return counts
+
+
+def _redistributable_rows(config: dict[str, Any], dataset_id: str,
+                          rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    governance = config.get("rights_governance", {})
+    if governance.get("mode", "compatibility") != "strict":
+        return rows
+    from content_intelligence.source_rights import RightsGateError, approved_source
+    dataset = next((item for item in config.get("datasets", []) if item.get("id") == dataset_id), {})
+    rights_by_source = {}
+    for source in dataset.get("sources", []):
+        source_id = source.get("rights_source_id", source.get("id"))
+        try:
+            rights_by_source[source_id] = approved_source(config, source)
+        except RightsGateError:
+            rights_by_source[source_id] = None
+    visible = []
+    for row in rows:
+        source_id = row.get("source", {}).get("source_id")
+        approval = rights_by_source.get(source_id)
+        if not approval or not approval.get("redistribute_allowed"):
+            continue
+        item = json.loads(json.dumps(row, ensure_ascii=False))
+        if not approval.get("body_allowed"):
+            item.get("metadata", {}).pop("summary", None)
+            if item.get("rights"):
+                item["rights"]["status"] = "restricted"
+            for asset in item.get("assets", []):
+                asset["rights_status"] = "restricted"
+                asset.pop("path", None)
+        visible.append(item)
+    return visible
+
+
+def _publish_data_catalog(root: Path, store_id: str, storage_mode: str,
+                          rights_register_sha256: str | None = None,
+                          changes_catalog: dict[str, Any] | None = None) -> dict[str, Any]:
+    exports_root = root / "exports"
+    datasets = []
+    for dataset_dir in sorted(path for path in exports_root.iterdir() if path.is_dir() and path.name != "changes") if exports_root.exists() else []:
+        entries = []
+        for fmt in _EXPORT_FORMATS:
+            manifest_path = dataset_dir / f"manifest.{fmt}.json"
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                artifact_name = manifest["artifact"]
+                artifact_relative = Path(artifact_name)
+                artifact_path = (dataset_dir / artifact_relative).resolve()
+                if (artifact_relative.is_absolute() or ".." in artifact_relative.parts
+                        or not artifact_path.is_relative_to(dataset_dir.resolve())
+                        or not artifact_path.is_file() or manifest.get("store_id") != store_id
+                        or _file_hash(artifact_path) != manifest.get("sha256")):
+                    continue
+                relative_manifest = manifest_path.relative_to(exports_root).as_posix()
+                entries.append({"format": fmt, "generation": manifest["generation"],
+                                "manifest_relative_path": relative_manifest,
+                                "manifest_sha256": _file_hash(manifest_path),
+                                "manifest_size_bytes": manifest_path.stat().st_size,
+                                "artifact": {"relative_path": artifact_path.relative_to(exports_root).as_posix(),
+                                             "sha256": manifest["sha256"],
+                                             "size_bytes": artifact_path.stat().st_size}})
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+                continue
+        if not entries:
+            continue
+        # Only advertise formats that were built from the same dataset snapshot.
+        groups: dict[tuple, list[dict[str, Any]]] = {}
+        for entry in entries:
+            manifest = json.loads((exports_root / entry["manifest_relative_path"]).read_text(encoding="utf-8"))
+            key = (manifest.get("dataset_fingerprint"), manifest.get("high_water_mark"),
+                   manifest.get("snapshot_fingerprint"), manifest.get("generation_group"))
+            groups.setdefault(key, []).append((entry, manifest))
+        coherent = max(groups.values(), key=len)
+        selected = [item[0] for item in coherent]
+        manifests = [item[1] for item in coherent]
+        representative = manifests[0]
+        row_count = int(representative.get("count", 0))
+        datasets.append({"dataset_id": dataset_dir.name,
+                         "type": representative.get("content_types", []),
+                         "schema_version": "1.0", "generation": representative["generation_group"],
+                         "created_at": representative["created_at"],
+                         "mode": storage_mode,
+                         "coverage": representative.get("coverage", {"item_count": row_count}),
+                         "high_water_mark": representative.get("high_water_mark"),
+                         "snapshot_fingerprint": representative.get("snapshot_fingerprint"),
+                         "rights_scope": representative.get("rights_scope", {}),
+                         "formats": [entry["format"] for entry in selected],
+                         "artifacts": [entry["artifact"] for entry in selected],
+                         "manifests": [{key: entry[key] for key in
+                                        ("format", "generation", "manifest_relative_path", "manifest_sha256", "manifest_size_bytes")}
+                                       for entry in selected]})
+    created = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    previous_path = exports_root / "catalog.json"
+    previous = {}
+    try:
+        previous = json.loads(previous_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    content = {"schema_version": "1.0", "store_id": store_id,
+               "rights_register_sha256": rights_register_sha256,
+               "datasets": datasets,
+               "changes": ({"catalog_relative_path": "changes/catalog.json",
+                            "catalog_sha256": _file_hash(exports_root / "changes" / "catalog.json"),
+                            "catalog_size_bytes": (exports_root / "changes" / "catalog.json").stat().st_size,
+                            "store_id": changes_catalog.get("store_id"),
+                            "high_water_mark": changes_catalog.get("high_water_mark"),
+                            "minimum_sequence": changes_catalog.get("minimum_sequence")}
+                           if changes_catalog else previous.get("changes"))}
+    comparable_previous = {key: previous.get(key) for key in content}
+    if comparable_previous == content and previous.get("generation"):
+        catalog = {**content, "generation": previous["generation"],
+                   "created_at": previous.get("created_at", created)}
+    else:
+        catalog = {**content, "generation": str(uuid.uuid4()), "created_at": created}
+    _atomic_bytes(previous_path, (json.dumps(catalog, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    return catalog
+
+
 def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
                             formats: list[str] | None = None, *, force: bool = False) -> dict[str, str]:
+    exports_root = resolve_data_root(config) / "exports"
+    lock = _SingleWriter(exports_root / ".publish.lock")
+    try:
+        return _publish_dataset_exports_locked(config, dataset_id, formats, force=force)
+    finally:
+        lock.close()
+
+
+def publish_change_segment(config: dict[str, Any], after_sequence: int = 0,
+                           limit: int = 1000) -> dict[str, Any]:
+    """Publish one immutable, detached outbox segment for independent consumers."""
+    root = resolve_data_root(config)
+    exports_root = root / "exports"
+    lock = _SingleWriter(exports_root / ".publish.lock")
+    try:
+        if config["storage"]["mode"] == "file":
+            raise ValueError("File storage has immutable snapshots and does not support CDC")
+        store = open_storage(config["storage"]["mode"], root,
+                             root / config["storage"].get("sqlite", "index.sqlite"), read_only=True,
+                             max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+        try:
+            raw_db = getattr(store, "db", None) or getattr(getattr(store, "index", None), "db", None)
+            if raw_db is not None:
+                raw_db.execute("BEGIN")
+            store_id = stable_store_id(root)
+            page = store.change_page(after_sequence, limit)
+            changes_root = exports_root / "changes"
+            changes_root.mkdir(parents=True, exist_ok=True)
+            catalog_path = changes_root / "catalog.json"
+            try:
+                old = json.loads(catalog_path.read_text(encoding="utf-8"))
+                segments = list(old.get("segments", [])) if old.get("store_id") == store_id else []
+            except (OSError, ValueError, TypeError):
+                segments = []
+            if page.get("events") and not page.get("resync_required"):
+                # The compatibility fields mirror payload and current membership; the detached
+                # contract publishes only the stable, sanitized event envelope.
+                events = [{key: event[key] for key in
+                           ("schema_version", "sequence", "event_id", "event_type", "occurred_at",
+                            "entity_type", "entity_id", "revision", "dataset_id", "payload") if key in event}
+                          for event in page["events"]]
+                if config.get("rights_governance", {}).get("mode", "compatibility") == "strict":
+                    from content_intelligence.source_rights import RightsGateError, approved_source
+                    allowed = {}
+                    for dataset in config.get("datasets", []):
+                        for source in dataset.get("sources", []):
+                            source_id = source.get("rights_source_id", source.get("id"))
+                            try:
+                                approval = approved_source(config, source)
+                            except RightsGateError:
+                                approval = None
+                            allowed[source_id] = bool(approval and approval.get("redistribute_allowed"))
+                    filtered = []
+                    content_types = {"content.created", "content.revised", "dataset.membership_added"}
+                    for event in events:
+                        source_id = event.get("payload", {}).get("source", {}).get("source_id")
+                        if source_id is not None and not allowed.get(source_id, False):
+                            if event.get("event_type") in content_types:
+                                continue
+                            event["payload"] = {key: value for key, value in event.get("payload", {}).items()
+                                                if key in {"id", "revision", "rights"}}
+                        filtered.append(event)
+                    events = filtered
+                body = "".join(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
+                               for event in events).encode("utf-8")
+                digest = hashlib.sha256(body).hexdigest()
+                segment_id = hashlib.sha256(
+                    f"{store_id}:{after_sequence}:{page['next_cursor']}:{digest}".encode("ascii")
+                ).hexdigest()[:32]
+                segment_name = f"segment-{digest[:32]}.jsonl"
+                segment_path = changes_root / segment_name
+                if not segment_path.exists():
+                    _atomic_bytes(segment_path, body)
+                if _file_hash(segment_path) != digest:
+                    raise ValueError("existing immutable CDC segment failed integrity validation")
+                manifest = {"schema_version": "1.0", "store_id": store_id,
+                            "segment_id": segment_id, "from_sequence_exclusive": after_sequence,
+                            "previous_segment_id": next((item.get("segment_id") for item in reversed(segments)
+                                                          if item.get("to_sequence_inclusive") == after_sequence), None),
+                            "to_sequence_inclusive": page["next_cursor"],
+                            "high_water_mark": page["high_water_mark"],
+                            "minimum_sequence": page["minimum_sequence"],
+                            "event_count": len(events), "artifact": segment_name,
+                            "sha256": digest, "size_bytes": len(body),
+                            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}
+                manifest_path = changes_root / f"manifest-{segment_id}.json"
+                if not manifest_path.exists():
+                    _atomic_bytes(manifest_path, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+                record = {"manifest_relative_path": manifest_path.name,
+                          "manifest_sha256": _file_hash(manifest_path),
+                          "manifest_size_bytes": manifest_path.stat().st_size,
+                          "from_sequence_exclusive": after_sequence,
+                          "to_sequence_inclusive": page["next_cursor"],
+                          "previous_segment_id": manifest["previous_segment_id"],
+                          "segment_id": segment_id}
+                segments = [item for item in segments if item.get("segment_id") != segment_id]
+                segments.append(record)
+                segments.sort(key=lambda item: (item["from_sequence_exclusive"], item["to_sequence_inclusive"]))
+            changes_catalog = {"schema_version": "1.0", "store_id": store_id,
+                               "high_water_mark": page["high_water_mark"],
+                               "minimum_sequence": page["minimum_sequence"],
+                               "segments": segments}
+            _atomic_bytes(catalog_path, (json.dumps(changes_catalog, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            catalog_lock = _SingleWriter(exports_root / ".catalog.lock")
+            try:
+                _publish_data_catalog(root, store_id, config["storage"]["mode"],
+                                      _rights_register_digest(config), changes_catalog)
+            finally:
+                catalog_lock.close()
+            return {**page, "segment_id": segments[-1]["segment_id"] if page.get("events") and segments else None,
+                    "catalog": str(catalog_path)}
+        finally:
+            store.close()
+    finally:
+        lock.close()
+
+
+def _publish_dataset_exports_locked(config: dict[str, Any], dataset_id: str,
+                                    formats: list[str] | None = None, *, force: bool = False) -> dict[str, str]:
     options = config.get("exports", {})
     formats = formats or options.get("formats", ["jsonl", "markdown", "sqlite"])
+    if (not isinstance(formats, list) or not formats
+            or any(fmt not in _EXPORT_FORMATS for fmt in formats) or len(set(formats)) != len(formats)):
+        raise ValueError("formats must be a non-empty list of distinct jsonl, markdown, sqlite values")
     root = resolve_data_root(config)
     store = open_storage(config["storage"]["mode"], root,
                          root / config["storage"].get("sqlite", "index.sqlite"), read_only=True,
                          max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
     try:
+        store_id = stable_store_id(root)
         raw_db = getattr(store, "db", None) or getattr(getattr(store, "index", None), "db", None)
         if raw_db is not None:
             raw_db.execute("BEGIN")
@@ -110,8 +391,19 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
         catalog_generation = None
         if catalog_path.is_file():
             catalog_generation = json.loads(catalog_path.read_text(encoding="utf-8")).get("generation")
-        rows = store.export(dataset_id, history=False)
+        rows = _redistributable_rows(config, dataset_id, store.export(dataset_id, history=False))
         fingerprint = _dataset_fingerprint(rows)
+        snapshot_fingerprint = fingerprint if config["storage"]["mode"] == "file" else None
+        high_water_mark = None
+        if config["storage"]["mode"] != "file":
+            snapshot_page = store.change_page(0, 1)
+            high_water_mark = snapshot_page["high_water_mark"]
+        generation_group = hashlib.sha256(
+            f"{store_id}:{dataset_id}:{fingerprint}:{high_water_mark}:{snapshot_fingerprint}".encode("utf-8")
+        ).hexdigest()[:32]
+        coverage = _coverage(rows)
+        rights_scope = _rights_scope(rows)
+        content_types = sorted({str(row.get("type", "unknown")) for row in rows})
         store._export_dataset = dataset_id
         configured_dataset = next((d for d in config.get("datasets", []) if d.get("id") == dataset_id), {})
         cursor = {}
@@ -131,6 +423,7 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
                     previous = json.loads(manifest_path.read_text(encoding="utf-8"))
                     artifact = (target_dir / previous["artifact"]).resolve()
                     if (previous.get("dataset_fingerprint") == fingerprint
+                            and previous.get("store_id") == store_id
                             and artifact.is_relative_to(target_dir.resolve()) and artifact.is_file()
                             and _file_hash(artifact) == previous.get("sha256")):
                         result[fmt] = previous["generation"]
@@ -160,10 +453,15 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
             _atomic_bytes(generation_path, body)
             manifest = {"schema_version": "1.0", "generation": generation,
                         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                        "generation_group": generation_group, "dataset_id": dataset_id,
+                        "store_id": store_id, "high_water_mark": high_water_mark,
+                        "snapshot_fingerprint": snapshot_fingerprint,
                         "dataset_fingerprint": fingerprint,
                         "source_checkpoints": cursor,
                         "change_capture": "full_generation" if config["storage"]["mode"] == "file" else "versioned_outbox_cdc",
-                        "count": len(rows), "sha256": hashlib.sha256(body).hexdigest(),
+                        "count": len(rows), "content_types": content_types,
+                        "coverage": coverage, "rights_scope": rights_scope,
+                        "sha256": hashlib.sha256(body).hexdigest(), "size_bytes": len(body),
                         "format": fmt, "artifact": generation_path.name}
             manifest_path = target_dir / f"manifest.{fmt}.json"
             # Manifest is the commit pointer; failures before this atomic replace keep its old generation.
@@ -175,6 +473,12 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
                 # The immutable generation and manifest are already valid; this pointer is compatibility-only.
                 pass
             result[fmt] = generation
+        catalog_lock = _SingleWriter(root / "exports" / ".catalog.lock")
+        try:
+            _publish_data_catalog(root, store_id, config["storage"]["mode"],
+                                  _rights_register_digest(config))
+        finally:
+            catalog_lock.close()
         return result
     finally:
         store.close()
