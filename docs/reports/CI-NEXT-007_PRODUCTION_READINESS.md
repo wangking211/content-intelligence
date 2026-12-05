@@ -72,10 +72,10 @@ No live collection was run. Test sample data was generated in pytest temporary d
 
 | ID | Status | Evidence |
 |---|---|---|
-| A01 | PASS | Baseline at `ba4aef2`; final suite has 114 passed, no tests weakened |
+| A01 | PASS | Baseline at `ba4aef2`; final CI run has 117 passed on each matrix job, no tests weakened |
 | A02 | PASS | Automated collect/export lifecycle and request/job state transition coverage |
-| A03 | PARTIAL | Cross-process claim and cancel races covered; scheduled/manual scheduler collision was not exercised as a separate process-level scenario |
-| A04 | PARTIAL | Idempotent stale request recovery tested; no forced process kill during a live bounded collection |
+| A03 | PASS | Run #14 passed cross-process and scheduled/manual request collision, single-writer and backup-conflict coverage on all four OS/Python jobs |
+| A04 | PASS | Run #14 passed deterministic Runner kill/restart, checkpoint preservation, successful retry and idempotent queued replay on all four jobs |
 | A05 | PASS | Live Runner config reload covers valid, invalid, repaired and concurrent writes |
 | A06 | PASS | Create/revise/withdraw/membership/rights/quarantine event contract tests; stable pagination and compaction resync |
 | A07 | PASS | Standard-library consumer replay and cursor-resume test |
@@ -107,4 +107,5 @@ No live collection was run. Test sample data was generated in pytest temporary d
 - A clean Windows Python 3.12.9 test environment passed 116 tests, with one local symlink test skipped because this host cannot create symlinks. Wheel build and isolated base/Web installs passed. Corrected remote matrix results are pending the Actions run for this commit.
 - New release-gate evidence covers a foreground scheduled collector with a simultaneous queued Web request, direct manual writer collision, read-only export during collection, backup refusal while the scheduler lock is held, and post-collision backup success.
 - A local RSS fixture kills a foreground Runner mid-response, proves its checkpoint does not advance, restarts and retries the scheduled job, then replays the same item through a queued Web request. One revision remains; the replay reports unchanged. Graceful Runner shutdown is verified on Windows with `CTRL_BREAK_EVENT` and on POSIX with `SIGTERM` by the same cross-platform test.
-- Original A03/A04 concurrency and recovery gates remain PARTIAL until the corrected full matrix passes. Browser-executed XSS and OS service-manager lifecycle evidence remain PARTIAL. A12-A14 remain BLOCKED without an approved live source and completed 24-hour/7-day trials. Production readiness is still not established.
+- Corrected GitHub Actions run [#14](https://github.com/wangking211/content-intelligence/actions/runs/47494711151) on final code SHA `46bc8ecf3239d2b1fbab430161a8bdb3e229f4f1` passed all Ubuntu/Windows × Python 3.11/3.12 jobs: 117 passed, zero skipped per job; compile, JavaScript syntax and base/Web wheel checks all passed. Linux symlink security executed and passed. The earlier one-skip local Windows evidence above describes the prior host-only run; it does not describe this final CI matrix.
+- A03 concurrency and A04 crash recovery are now PASS. Browser-executed XSS and OS service-manager lifecycle evidence remain PARTIAL. A12-A14 remain BLOCKED without approved sources and completed 24-hour/7-day trials. Production readiness is still not established.

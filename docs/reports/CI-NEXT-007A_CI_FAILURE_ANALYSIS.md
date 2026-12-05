@@ -1,7 +1,8 @@
 # CI-NEXT-007A CI Failure Analysis
 
 - Diagnosed baseline SHA: `38139d13c150d03eb2bbda336b0e62add6eb1988`
-- Corrective implementation SHA: `fbdffed2c427ce79d918941bcdbdc5aa932569b1`
+- CI dependency-fix SHA: `fbdffed2c427ce79d918941bcdbdc5aa932569b1`
+- Final release-gate SHA: `46bc8ecf3239d2b1fbab430161a8bdb3e229f4f1`
 - CI run: [run 47491662084](https://github.com/wangking211/content-intelligence/actions/runs/47491662084)
 - Diagnosis date: 2026-12-05 (Asia/Shanghai)
 - Full workflow-job logs were retrieved for all four matrix jobs before edits.
@@ -27,7 +28,7 @@ The workflow now installs `-e ".[web]" pytest httpx2`. The Web stack remains opt
 
 ## Additional Windows process-lock finding
 
-After installing the complete test dependencies, the existing abrupt-process-release tests could fail on this Windows host when immediately reacquiring an OS byte-range lock after `TerminateProcess`. Microsoft documents that lock release after process termination can be asynchronous and dependent on system resources ([Windows lock-file behavior](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-unlockfile)). The tests now poll for release for at most five seconds and still fail if the lock does not become available within that bound. This is separate from the four original run #11 failures.
+After installing the complete test dependencies, abrupt process termination exposed a Windows lock-release timing condition. The first corrected workflow attempt (#12) showed the new restart test starting before the scheduler lock had been released. Waiting for that lock exposed the same issue with the FileStorage writer lock (#13). Microsoft documents that lock release after process termination can be asynchronous and dependent on system resources ([Windows lock-file behavior](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-unlockfile)). The test now proves both scheduler and file-writer locks become available within five seconds before restarting. The final matrix passed on all platforms.
 
 ## Added operational evidence
 
@@ -37,10 +38,10 @@ Captured local fixture evidence from Windows 11 / Python 3.12.9:
 
 ```text
 first runner exit code: 1 (forced termination)
-interrupted scheduled job: 7d651225-aa75-4dad-a261-5b593b4bd0e0
-retry scheduled job:      763b090d-c581-426f-8d0a-a1d6eab6b3a3
+interrupted scheduled job: ce5ad818-a870-4c95-8848-e4676336228a
+retry scheduled job:      4169e230-6945-4c9f-8362-7fd24dc26981
 queued Web request:       web-during-runner-restart
-Web request job:          fcfa7c78-80bb-4a6c-aad3-d060b051f795
+Web request job:          2857f2a8-fa83-4db1-92ce-c097ccbb00c0
 checkpoint before kill:   {"etag":"\"before\""}
 checkpoint after retry:   {"etag":"\"retry\"","last_modified":""}
 checkpoint after replay:  {"etag":"\"replayed\""}
@@ -48,7 +49,7 @@ revisions after retry/replay: 1 (revision 1)
 manual replay outcome:    unchanged=1, inserted=0, updated=0
 ```
 
-The machine-readable evidence file was emitted under the test's pytest temporary directory as `ci007a-crash-recovery-evidence.json`; the test and output are generated from the local fixture, not an authorized live source.
+The machine-readable evidence file from the final local run is `C:\Users\wang\AppData\Local\Temp\ci007a-final-evidence-1392c5249b554638b9047f931bd4c1df\test_kill_runner_during_feed_r0\ci007a-crash-recovery-evidence.json`. It is generated from the local fixture, not an authorized live source.
 
 ## Post-fix verification
 
@@ -60,21 +61,32 @@ On the clean Windows Python 3.12.9 virtual environment with `[web]`, `pytest`, a
 - `git diff --check`: passed.
 - Wheel build and `scripts/verify_package_install.py`: base and Web wheel install checks passed; wheel SHA-256 `750fb849513607b3a017f0bdf2fa7e069e1ebb85f5f9eea921abf8b000776919`.
 
-The corrected remote Ubuntu/Windows × Python 3.11/3.12 matrix was not yet available when this analysis was committed. Linux symlink execution and cross-matrix results remain gated on the new Actions run.
+## Corrected GitHub Actions run #14
+
+Run [47494711151](https://github.com/wangking211/content-intelligence/actions/runs/47494711151) completed successfully on final release-gate SHA `46bc8ecf3239d2b1fbab430161a8bdb3e229f4f1`:
+
+| Runner | Python | Test result | Wheel build and clean base/Web installs |
+|---|---|---|---|
+| Ubuntu | 3.11.18 | 117 passed, 0 skipped | PASS |
+| Ubuntu | 3.12.16 | 117 passed, 0 skipped | PASS |
+| Windows Server 2025 | 3.11.9 | 117 passed, 0 skipped | PASS |
+| Windows Server 2025 | 3.12.10 | 117 passed, 0 skipped | PASS |
+
+The Ubuntu jobs execute the symlink escape test successfully; it is not skipped on Linux. Compileall and JavaScript syntax checks also passed in every job.
 
 ## 007A acceptance status at this SHA
 
 | ID | Status | Evidence / remaining gate |
 |---|---|---|
 | A01 | PASS | Full run #11 job logs captured; common root cause recorded above |
-| A02 | PARTIAL | Workflow corrected, local Windows 3.12.9 suite passes; await four remote jobs |
+| A02 | PASS | Run #14: all four Ubuntu/Windows × Python 3.11/3.12 jobs passed |
 | A03 | PASS | Wheel built; isolated base and Web wheel install checks passed |
-| A04 | PARTIAL | Local process/request collision tests pass; await matrix results, including Linux |
-| A05 | PARTIAL | Deterministic forced-kill/restart/replay test passes locally; await matrix results |
+| A04 | PASS | Scheduled/manual collision, backup refusal, read-only export, process lock release and queued replay passed on all four jobs |
+| A05 | PASS | Forced Runner kill/restart with deterministic RSS fixture passed on all four jobs |
 | A06 | PARTIAL | Browser-executed XSS was not run; no real browser script-execution/network assertion evidence |
-| A07 | PARTIAL | Windows local symlink test skips by platform; await Ubuntu matrix to prove it executes and passes |
+| A07 | PASS | Linux matrix jobs ran and passed the symlink escape test (117 passed, 0 skipped) |
 | A08 | PARTIAL | Foreground Runner start/restart/graceful stop tested; no systemd service was installed (host is Windows) |
 | A09 | BLOCKED | No source permission or approved live trial was supplied; metrics must not be fabricated |
 | A10 | PASS | Exact SHA, evidence limits and remaining blocked/partial gates documented |
 
-No production-ready claim is made. Run #11 was red; the new Actions run must pass before A02, A04, A05 and A07 can be upgraded based on cross-platform evidence.
+No production-ready claim is made. Run #11's dependency defect is closed and run #14 is green; browser XSS execution, OS service-manager evidence, and approved live/duration trials remain open.
