@@ -99,3 +99,12 @@ No live collection was run. Test sample data was generated in pytest temporary d
 - Keep protected YAML/environment secrets outside the archive and store backups in an access-controlled location. Restore only to a new data root, compare the restored manifest and hashes, then switch the operator-managed service.
 - CDC consumers must persist their own cursors and rebuild from an export whenever `resync_required` is true. Compaction is operator controlled; export generations currently have no automatic retention policy.
 - Overview storage bytes measure only the SQLite index, not File/Hybrid asset trees. Monitor volume capacity separately.
+
+## CI-NEXT-007A follow-up (2026-12-05)
+
+- Corrective code SHA: `fbdffed2c427ce79d918941bcdbdc5aa932569b1`.
+- Run #11's four matrix failures were diagnosed from complete logs: the CI test job installed the base package even though one suite test imports the optional Web adapter. The workflow now installs the Web extra and the test client's `httpx2` dependency. Details and per-runner traceback summary: [`CI-NEXT-007A_CI_FAILURE_ANALYSIS.md`](CI-NEXT-007A_CI_FAILURE_ANALYSIS.md).
+- A clean Windows Python 3.12.9 test environment passed 116 tests, with one local symlink test skipped because this host cannot create symlinks. Wheel build and isolated base/Web installs passed. Corrected remote matrix results are pending the Actions run for this commit.
+- New release-gate evidence covers a foreground scheduled collector with a simultaneous queued Web request, direct manual writer collision, read-only export during collection, backup refusal while the scheduler lock is held, and post-collision backup success.
+- A local RSS fixture kills a foreground Runner mid-response, proves its checkpoint does not advance, restarts and retries the scheduled job, then replays the same item through a queued Web request. One revision remains; the replay reports unchanged. Graceful Runner shutdown is verified on Windows with `CTRL_BREAK_EVENT` and on POSIX with `SIGTERM` by the same cross-platform test.
+- Original A03/A04 concurrency and recovery gates remain PARTIAL until the corrected full matrix passes. Browser-executed XSS and OS service-manager lifecycle evidence remain PARTIAL. A12-A14 remain BLOCKED without an approved live source and completed 24-hour/7-day trials. Production readiness is still not established.
