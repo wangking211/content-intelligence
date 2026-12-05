@@ -5,7 +5,7 @@
 - Task package: `E:\workSpace\AIProject\ai-platform\CI-NEXT-009_Topic_Event_Research_Codex.zip`.
 - Run date: 2026-12-05 (Asia/Shanghai); Windows, Python 3.12.
 - External sources: none accessed; all test content is synthetic and local.
-- Implementation commit: `a6dcfe5a2571a6b95d10b88d7cd5c4baded77da2` (`feat: add topic and event research`). This audit report is committed separately immediately after it.
+- Implementation commit: `a6dcfe5a2571a6b95d10b88d7cd5c4baded77da2` (`feat: add topic and event research`). Report was first committed as `109e2d9a921877b7e4ec146ec249ea878ab84202`; this post-CI update records the final matrix result.
 
 ## Delivered
 
@@ -25,13 +25,13 @@
 - `git diff --check` — passed; Git emitted only expected working-tree LF-to-CRLF notices on Windows.
 - 100,000 synthetic topic matches through `_events`: 1 event, 100,000 retained members, 10.4 seconds and 52.8 MiB tracemalloc peak on this machine. Command used an inline fixture; no source data or persistent fixture file was created. This measures the event-grouping stage only, not end-to-end 100k storage export/build or production resource limits.
 - Web route tests exercise real local SQLite data, topic list/query, CSRF rejection, successful decision, and stale ETag/version conflict. A browser-based XSS execution assertion was not run.
-- No wheel was built locally and no new GitHub Actions matrix run is claimed. The baseline CI-008 implementation had green four-way CI run #16; the later report-only run #17 had an unresolved Windows/Python 3.11 runner-recovery failure documented in `CI-NEXT-008_SOURCE_CATALOG_LIVE_PILOT.md`. CI-NEXT-009 needs a fresh Windows/Linux × Python 3.11/3.12 wheel/install run.
+- GitHub Actions [CI run #19](https://github.com/wangking211/content-intelligence/actions/runs/47513439272) completed successfully for Windows/Linux × Python 3.11/3.12. Each job passed dependency installation, Python compile + JavaScript syntax checks, pytest, wheel build and clean install smoke checks. This run also revalidated the previously documented intermittent Windows/Python 3.11 recovery tests.
 
 ## Acceptance matrix
 
 | ID | Status | Evidence / limitation |
 |---|---|---|
-| A01 | PARTIAL | Local Python 3.12 suite passes. No fresh four-way CI/wheel run for this change; historical Windows/Python 3.11 runner-recovery failure remains open. |
+| A01 | PASS | CI run #19 passed all four OS/Python jobs and wheel/install smoke checks. |
 | A02 | PASS | Export fingerprint no-op reuse, explicit force, membership/right-aware refresh and generation failure preservation are covered. |
 | A03 | PASS | Current membership and rights are reconciled; revoked content is removed from research matches/evidence. |
 | A04 | PASS (tests) | Retry checkpoint remains bounded; failure isolation and operator replay are tested. No live feed failure injection was performed. |
@@ -50,7 +50,6 @@
 ## Remaining gates and limitations
 
 - Obtain explicit source authorization, scope and at least 30 human-labeled same-event/different-event pairs before a live pilot or quality metrics. Until then, do not enable or publish findings from unreviewed research output.
-- Run the Windows/Linux Python 3.11/3.12 CI matrix with base/Web wheel install checks; resolve any existing Windows recovery gate before treating A01 as PASS.
 - Complete browser-based XSS and keyboard/accessibility checks for the research subview. HTML text is escaped in the view, but this is not represented as a browser security audit.
 - Run approved optional-provider, service-manager, 24-hour and 7-day operational checks before claiming production readiness.
 - The 100k benchmark covers only event grouping with in-memory synthetic rows. Storage enumeration and full research build remain materialized in memory and require separate workload sizing before production-scale datasets.
