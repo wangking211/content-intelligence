@@ -310,6 +310,55 @@ def create_app(config_path: str | Path) -> FastAPI:
             raise HTTPException(429, "RETRY_COOLDOWN", headers={"Retry-After": str(exc.seconds)}) from exc
         except ValueError as exc: raise HTTPException(409, str(exc)) from exc
 
+    @app.get("/api/v1/research/topics")
+    def research_topics(dataset: str | None = None):
+        from content_intelligence.research import ResearchError, read_research
+        root = resolve_data_root(cfg()) / "research"
+        topics = []
+        if root.is_dir():
+            for directory in sorted(root.iterdir()):
+                if not directory.is_dir() or not (directory / "manifest.json").is_file():
+                    continue
+                try:
+                    manifest, _, events = read_research(cfg(), directory.name, dataset, refresh=False)
+                    if dataset and dataset not in manifest.get("dataset_ids", []):
+                        continue
+                    topics.append({"topic_id": directory.name, "generation": manifest["generation"],
+                                   "decision_version": manifest.get("decision_version", 0),
+                                   "counts": {"events": len(events), "matches": manifest.get("counts", {}).get("matches", 0)},
+                                   "dataset_ids": manifest.get("dataset_ids", [])})
+                except (OSError, ValueError, ResearchError):
+                    continue
+        return {"items": topics[:100], "etag": config_etag(config_file)}
+
+    @app.get("/api/v1/research/{topic_id}")
+    def research_results(topic_id: str, dataset: str | None = None):
+        from content_intelligence.research import ResearchError, read_research
+        try:
+            manifest, matches, events = read_research(cfg(), topic_id, dataset, refresh=False)
+            return {"topic_id": topic_id, "generation": manifest["generation"],
+                    "decision_version": manifest.get("decision_version", 0),
+                    "matches": matches[:500], "events": events[:500],
+                    "counts": {"matches": len(matches), "events": len(events)},
+                    "etag": config_etag(config_file)}
+        except (OSError, ValueError, ResearchError) as exc:
+            raise HTTPException(404, "research generation not found or invalid") from exc
+
+    @app.post("/api/v1/research/{topic_id}/decisions")
+    async def research_decision(topic_id: str, request: Request, if_match: str | None = Header(default=None)):
+        from content_intelligence.research import ResearchError, record_decision
+        body = await json_body(request)
+        _match_etag(config_file, if_match)
+        try:
+            state = record_decision(cfg(), topic_id, body.get("action", ""), body.get("event_id", ""),
+                expected_version=body.get("expected_version"), other_event_ids=body.get("other_event_ids"),
+                member=body.get("member"), note=body.get("note"))
+            return JSONResponse({"decision_version": state["version"], "saved": True},
+                                headers={"ETag": config_etag(config_file)})
+        except ResearchError as exc:
+            status = 409 if "CONFLICT" in str(exc) or "current research" in str(exc) else 422
+            raise HTTPException(status, str(exc)) from exc
+
     @app.get("/api/v1/exports")
     def exports(limit: int = 50, offset: int = 0, page: bool = False):
         if not 1 <= limit <= 200 or offset < 0: raise HTTPException(422, "invalid pagination")

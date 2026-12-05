@@ -14,7 +14,7 @@ def load_state(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {"cursor": 0, "seen_event_ids": []}
+        return {"cursor": 0, "seen_event_ids": [], "refresh_required": [], "invalidations": []}
 
 
 def persist_state(path: Path, state: dict) -> None:
@@ -34,17 +34,33 @@ def consume_page(state: dict, page: dict) -> tuple[dict, list[dict]]:
     if page.get("resync_required"):
         state["cursor"] = page["high_water_mark"]
         state["seen_event_ids"] = []
+        state["resync_required"] = True
+        state["refresh_required"] = []
+        state["invalidations"] = [{"scope": "all", "reason": "cursor_expired; rebuild from a current full snapshot"}]
         return state, []
     seen = set(state.get("seen_event_ids", []))
     applied = []
+    refresh_required = set(state.get("refresh_required", []))
+    invalidations = list(state.get("invalidations", []))
     for event in page.get("events", []):
         event_id = event["event_id"]
         if event_id in seen:
             continue
         applied.append(event)
         seen.add(event_id)
+        event_type = event.get("event_type")
+        entity_id = event.get("entity_id") or event.get("id")
+        if event_type in {"content.created", "content.revised", "dataset.membership_added"} and entity_id:
+            refresh_required.add(entity_id)
+        if event_type in {"content.withdrawn", "dataset.membership_removed", "asset.rights_downgraded", "asset.quarantined"}:
+            invalidations.append({"event_id": event_id, "event_type": event_type, "entity_id": entity_id,
+                                  "dataset_id": event.get("dataset_id") or event.get("payload", {}).get("dataset_id"),
+                                  "action": "drop_or_revalidate_before_serving"})
     state["cursor"] = page.get("next_cursor", state.get("cursor", 0))
     state["seen_event_ids"] = sorted(seen)[-10_000:]
+    state["refresh_required"] = sorted(refresh_required)[-10_000:]
+    state["invalidations"] = invalidations[-10_000:]
+    state["resync_required"] = False
     return state, applied
 
 
@@ -69,7 +85,9 @@ def main() -> int:
     print(json.dumps({"applied": len(applied), "cursor": state["cursor"],
                       "high_water_mark": page.get("high_water_mark"),
                       "has_more": page.get("has_more", False),
-                      "resync_required": page.get("resync_required", False)}))
+                      "resync_required": page.get("resync_required", False),
+                      "refresh_required": len(state.get("refresh_required", [])),
+                      "invalidations": len(state.get("invalidations", []))}))
     return 0
 
 

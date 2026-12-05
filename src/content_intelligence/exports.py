@@ -76,8 +76,26 @@ def _snapshot_bytes(rows: list[dict[str, Any]], store) -> bytes:
         Path(name).unlink(missing_ok=True)
 
 
+def _dataset_fingerprint(rows: list[dict[str, Any]]) -> str:
+    """Hash the dataset-visible latest payload, including membership and rights metadata."""
+    digest = hashlib.sha256()
+    for row in rows:
+        visible = {key: value for key, value in row.items() if key != "last_seen"}
+        digest.update(json.dumps(visible, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _file_hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
-                            formats: list[str] | None = None) -> dict[str, str]:
+                            formats: list[str] | None = None, *, force: bool = False) -> dict[str, str]:
     options = config.get("exports", {})
     formats = formats or options.get("formats", ["jsonl", "markdown", "sqlite"])
     root = resolve_data_root(config)
@@ -93,6 +111,7 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
         if catalog_path.is_file():
             catalog_generation = json.loads(catalog_path.read_text(encoding="utf-8")).get("generation")
         rows = store.export(dataset_id, history=False)
+        fingerprint = _dataset_fingerprint(rows)
         store._export_dataset = dataset_id
         configured_dataset = next((d for d in config.get("datasets", []) if d.get("id") == dataset_id), {})
         cursor = {}
@@ -106,6 +125,18 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
         target_dir = root / "exports" / dataset_id
         result = {}
         for fmt in formats:
+            manifest_path = target_dir / f"manifest.{fmt}.json"
+            if not force:
+                try:
+                    previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    artifact = (target_dir / previous["artifact"]).resolve()
+                    if (previous.get("dataset_fingerprint") == fingerprint
+                            and artifact.is_relative_to(target_dir.resolve()) and artifact.is_file()
+                            and _file_hash(artifact) == previous.get("sha256")):
+                        result[fmt] = previous["generation"]
+                        continue
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
             generation = str(uuid.uuid4())
             if fmt == "jsonl":
                 body = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows).encode("utf-8")
@@ -129,6 +160,7 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
             _atomic_bytes(generation_path, body)
             manifest = {"schema_version": "1.0", "generation": generation,
                         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                        "dataset_fingerprint": fingerprint,
                         "source_checkpoints": cursor,
                         "change_capture": "full_generation" if config["storage"]["mode"] == "file" else "versioned_outbox_cdc",
                         "count": len(rows), "sha256": hashlib.sha256(body).hexdigest(),
@@ -146,3 +178,49 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
         return result
     finally:
         store.close()
+
+
+def prune_export_generations(config: dict[str, Any], dataset_id: str, *, keep: int = 5,
+                             fmt: str | None = None, apply: bool = False,
+                             min_age_hours: int = 24) -> dict[str, Any]:
+    if dataset_id not in {dataset.get("id") for dataset in config.get("datasets", [])}:
+        raise ValueError("unknown dataset")
+    if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+        raise ValueError("keep must be at least 1")
+    if fmt is not None and fmt not in {"jsonl", "markdown", "sqlite"}:
+        raise ValueError("unsupported export format")
+    if isinstance(min_age_hours, bool) or not isinstance(min_age_hours, int) or min_age_hours < 24:
+        raise ValueError("min_age_hours must be at least 24 to protect recent readers")
+    target = resolve_data_root(config) / "exports" / dataset_id
+    if not target.is_dir():
+        return {"dry_run": not apply, "candidates": [], "removed": []}
+    formats = [fmt] if fmt else ["jsonl", "markdown", "sqlite"]
+    active = set()
+    candidates = []
+    cutoff = datetime.now(timezone.utc).timestamp() - min_age_hours * 3600
+    for selected_format in formats:
+        try:
+            manifest = json.loads((target / f"manifest.{selected_format}.json").read_text(encoding="utf-8"))
+            current = (target / manifest["artifact"]).resolve()
+            if current.is_relative_to(target.resolve()):
+                active.add(current)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        suffix = {"jsonl": ".jsonl", "markdown": ".markdown", "sqlite": ".sqlite"}[selected_format]
+        generations = sorted((path for path in target.glob(f"generation-*{suffix}") if path.is_file()),
+                             key=lambda path: path.stat().st_mtime, reverse=True)
+        for path in generations[keep:]:
+            resolved = path.resolve()
+            if resolved in active or not resolved.is_relative_to(target.resolve()) or path.stat().st_mtime >= cutoff:
+                continue
+            candidates.append(path)
+    removed = []
+    if apply:
+        for path in candidates:
+            try:
+                path.unlink()
+                removed.append(path.name)
+            except FileNotFoundError:
+                continue
+    return {"dry_run": not apply, "min_age_hours": min_age_hours,
+            "candidates": [path.name for path in candidates], "removed": removed}

@@ -79,8 +79,60 @@ def test_collection_exports_publish_immutable_artifacts_and_manifest_last(tmp_pa
         original_write(path, body)
     monkeypatch.setattr(export_module, "_atomic_bytes", fail_generation)
     with pytest.raises(OSError, match="injected"):
-        publish_dataset_exports(config, "news", ["jsonl"])
+        publish_dataset_exports(config, "news", ["jsonl"], force=True)
     assert (root / "exports" / "news" / "manifest.jsonl.json").read_bytes() == old
+
+
+def test_export_generation_changes_only_when_dataset_view_changes_or_forced(tmp_path):
+    config = {"_config_dir": str(tmp_path),
+              "storage": {"mode": "sqlite", "root": str(tmp_path / "data"), "sqlite": "index.sqlite"},
+              "exports": {"formats": ["jsonl"]}}
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    store.put("news", _item())
+    store.close()
+    first = publish_dataset_exports(config, "news", ["jsonl"])["jsonl"]
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    assert store.put("news", _item()) == "unchanged"
+    store.close()
+    second = publish_dataset_exports(config, "news", ["jsonl"])["jsonl"]
+    assert first == second
+    forced = publish_dataset_exports(config, "news", ["jsonl"], force=True)["jsonl"]
+    assert forced != first
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    store.put("news", {**_item("Story revised"), "rights": {"status": "permitted", "permission_basis": "operator grant"}})
+    store.close()
+    changed = publish_dataset_exports(config, "news", ["jsonl"])["jsonl"]
+    assert changed != forced
+
+
+def test_export_generation_cleanup_is_dry_run_by_default_and_keeps_current_manifest(tmp_path):
+    import os
+    from datetime import datetime, timezone
+    from content_intelligence.exports import prune_export_generations
+
+    config = {"_config_dir": str(tmp_path),
+              "storage": {"mode": "sqlite", "root": str(tmp_path / "data"), "sqlite": "index.sqlite"},
+              "exports": {"formats": ["jsonl"]}, "datasets": [{"id": "news", "sources": []}]}
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    store.put("news", _item())
+    store.close()
+    generations = []
+    for _ in range(3):
+        generations.append(publish_dataset_exports(config, "news", ["jsonl"], force=True)["jsonl"])
+    directory = tmp_path / "data" / "exports" / "news"
+    manifests = [json.loads((directory / "manifest.jsonl.json").read_text(encoding="utf-8"))]
+    current = manifests[0]["artifact"]
+    old_files = [directory / f"generation-{value}.jsonl" for value in generations if f"generation-{value}.jsonl" != current]
+    old_stamp = datetime.now(timezone.utc).timestamp() - 48 * 3600
+    for path in old_files:
+        os.utime(path, (old_stamp, old_stamp))
+    plan = prune_export_generations(config, "news", keep=1, fmt="jsonl")
+    assert plan["dry_run"] and len(plan["candidates"]) == 2
+    assert all(path.is_file() for path in old_files)
+    result = prune_export_generations(config, "news", keep=1, fmt="jsonl", apply=True)
+    assert result["removed"] == result["candidates"]
+    assert (directory / current).is_file()
+    assert all(not path.exists() for path in old_files)
 
 
 def test_killed_runner_recovers_persisted_running_job(tmp_path):

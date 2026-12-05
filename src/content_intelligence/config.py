@@ -124,6 +124,7 @@ def validate_config(data: dict[str, Any]) -> None:
         raise ConfigError("policy.media_download must remain false; this release does not download media")
     _positive_int(policy.get("max_candidates_per_source", 500), "policy.max_candidates_per_source")
     _positive_int(policy.get("max_collection_seconds", 300), "policy.max_collection_seconds")
+    _positive_int(policy.get("max_candidate_retries", 5), "policy.max_candidate_retries")
     scheduler = data.get("scheduler", {})
     if not isinstance(scheduler, dict):
         raise ConfigError("scheduler must be a mapping")

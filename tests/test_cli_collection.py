@@ -145,5 +145,5 @@ datasets: [{id: news, sources: []}]
         return original(path, content)
 
     monkeypatch.setattr(exports_module, "_atomic_bytes", fail_manifest)
-    assert main(["export", "--config", str(config), "--dataset", "news", "--format", "jsonl"]) == 2
+    assert main(["export", "--config", str(config), "--dataset", "news", "--format", "jsonl", "--force"]) == 2
     assert manifest.read_text(encoding="utf-8") == previous

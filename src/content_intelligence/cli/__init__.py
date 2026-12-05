@@ -70,6 +70,7 @@ def _parser() -> argparse.ArgumentParser:
         elif name == "export":
             command.add_argument("--format", choices=("jsonl", "markdown"), required=True)
             command.add_argument("--history", action="store_true")
+            command.add_argument("--force", action="store_true", help="publish a new export generation even when inputs are unchanged")
     serve = sub.add_parser("serve", help="start the optional local Web workbench")
     serve.add_argument("--config", default="config.yaml")
     serve.add_argument("--host", default="127.0.0.1")
@@ -96,6 +97,49 @@ def _parser() -> argparse.ArgumentParser:
     catalog_add.add_argument("--config", default="config.yaml")
     catalog_add.add_argument("--template", action="append", required=True, dest="templates")
     catalog_add.add_argument("--dataset", required=True)
+    replay = sub.add_parser("replay-failures", help="move isolated feed candidate failures back to the bounded retry list")
+    replay.add_argument("--config", default="config.yaml")
+    replay.add_argument("--dataset", required=True)
+    replay.add_argument("--source", required=True)
+    research = sub.add_parser("research", help="build and inspect rebuildable topic research data")
+    research_commands = research.add_subparsers(dest="research_command", required=True)
+    research_build = research_commands.add_parser("build", help="rebuild matches and event candidates from permitted stored metadata")
+    research_build.add_argument("--config", default="config.yaml")
+    research_build.add_argument("--rules", required=True, help="JSON TopicRule file")
+    research_build.add_argument("--dataset", action="append", dest="datasets")
+    research_build.add_argument("--force", action="store_true")
+    research_query = research_commands.add_parser("query", help="query the current topic generation")
+    research_query.add_argument("--config", default="config.yaml")
+    research_query.add_argument("--topic", required=True)
+    research_query.add_argument("--dataset")
+    research_query.add_argument("--kind", choices=("events", "matches"), default="events")
+    research_query.add_argument("--limit", type=int, default=50)
+    research_query.add_argument("--offset", type=int, default=0)
+    research_export = research_commands.add_parser("export", help="write JSON, JSONL, or Markdown research output")
+    research_export.add_argument("--config", default="config.yaml")
+    research_export.add_argument("--topic", required=True)
+    research_export.add_argument("--dataset")
+    research_export.add_argument("--format", choices=("json", "jsonl", "markdown"), default="jsonl")
+    research_export.add_argument("--output", required=True)
+    research_decide = research_commands.add_parser("decide", help="persist an operator decision about event candidates")
+    research_decide.add_argument("--config", default="config.yaml")
+    research_decide.add_argument("--topic", required=True)
+    research_decide.add_argument("--event", required=True)
+    research_decide.add_argument("--action", choices=("confirm", "reject", "lock", "split", "merge"), required=True)
+    research_decide.add_argument("--other-event", action="append", dest="other_events")
+    research_decide.add_argument("--member-id")
+    research_decide.add_argument("--revision", type=int)
+    research_decide.add_argument("--note")
+    research_decide.add_argument("--expected-version", type=int)
+    exports = sub.add_parser("exports", help="inspect and prune immutable export generations")
+    exports_commands = exports.add_subparsers(dest="exports_command", required=True)
+    prune = exports_commands.add_parser("prune", help="plan old-generation cleanup (dry-run unless --apply is supplied)")
+    prune.add_argument("--config", default="config.yaml")
+    prune.add_argument("--dataset", required=True)
+    prune.add_argument("--format", choices=("jsonl", "markdown", "sqlite"))
+    prune.add_argument("--keep", type=int, default=5)
+    prune.add_argument("--min-age-hours", type=int, default=24)
+    prune.add_argument("--apply", action="store_true")
     cleanup = sub.add_parser("cleanup-assets", help="list or quarantine unreferenced local asset files")
     cleanup.add_argument("--config", default="config.yaml")
     cleanup.add_argument("--apply", action="store_true", help="move listed files into quarantine; default is dry-run")
@@ -209,6 +253,42 @@ def _run_action(args) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         config = load_config(args.config)
+        if args.command == "exports" and args.exports_command == "prune":
+            from content_intelligence.exports import prune_export_generations
+            result = prune_export_generations(config, args.dataset, keep=args.keep, fmt=args.format,
+                                              apply=args.apply, min_age_hours=args.min_age_hours)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "research":
+            from content_intelligence.research import (ResearchError, build_research, export_research,
+                load_rule, read_research, record_decision)
+            if args.research_command == "build":
+                manifest = build_research(config, load_rule(args.rules), args.datasets, force=args.force)
+                print(json.dumps(manifest, ensure_ascii=False, indent=2))
+                return 0
+            if args.research_command == "query":
+                if args.limit < 1 or args.limit > 500 or args.offset < 0:
+                    raise ResearchError("limit must be 1..500 and offset cannot be negative")
+                manifest, matches, events = read_research(config, args.topic, args.dataset)
+                records = events if args.kind == "events" else matches
+                print(json.dumps({"manifest": manifest, "total": len(records),
+                                  "items": records[args.offset:args.offset + args.limit]}, ensure_ascii=False, indent=2))
+                return 0
+            if args.research_command == "export":
+                result = export_research(config, args.topic, args.output, args.format, args.dataset)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return 0
+            if args.research_command == "decide":
+                member = None
+                if args.member_id is not None or args.revision is not None:
+                    if args.member_id is None or args.revision is None:
+                        raise ResearchError("split requires both --member-id and --revision")
+                    member = {"content_id": args.member_id, "revision": args.revision}
+                state = record_decision(config, args.topic, args.action, args.event,
+                    expected_version=args.expected_version, other_event_ids=args.other_events,
+                    member=member, note=args.note)
+                print(json.dumps({"decision_version": state["version"], "decisions": len(state["decisions"])}, ensure_ascii=False))
+                return 0
         if args.command == "cleanup-assets":
             if config["storage"]["mode"] not in {"file", "hybrid"}:
                 raise ConfigError("asset cleanup is available for File and Hybrid storage only")
@@ -219,6 +299,35 @@ def _run_action(args) -> int:
                 store.close()
             print(json.dumps({"dry_run": not args.apply, "count": len(paths), "paths": paths}, ensure_ascii=False))
             return 0
+        if args.command == "replay-failures":
+            dataset = next((d for d in config["datasets"] if d["id"] == args.dataset), None)
+            if dataset is None or not any(s["id"] == args.source for s in dataset.get("sources", [])):
+                raise ConfigError("unknown dataset or source")
+            store = _storage(config, read_only=False)
+            try:
+                key = f"{args.dataset}--{args.source}"
+                checkpoint = json.loads(store.get_checkpoint(key) or "{}")
+                failures = checkpoint.get("failed_candidates", [])
+                retry_candidates = checkpoint.get("retry_candidates", [])
+                replayed = []
+                for entry in failures:
+                    candidate = entry.get("candidate") if isinstance(entry, dict) else None
+                    if isinstance(candidate, dict):
+                        candidate = {**candidate, "retry_attempt": 0}
+                        replayed.append(candidate)
+                if not replayed:
+                    print(json.dumps({"replayed": 0, "remaining_failed": len(failures)}, ensure_ascii=False))
+                    return 0
+                updated = {**checkpoint, "retry_candidates": replayed + retry_candidates,
+                           "failed_candidates": []}
+                encoded = json.dumps(updated, sort_keys=True)
+                if len(encoded.encode("utf-8")) > 2_000_000:
+                    raise ConfigError("replayed candidates exceed the 2 MB checkpoint limit")
+                store.checkpoint(key, encoded)
+                print(json.dumps({"replayed": len(replayed), "remaining_failed": 0}, ensure_ascii=False))
+                return 0
+            finally:
+                store.close()
         if args.command == "backup":
             from content_intelligence.backup import create_backup
             print(json.dumps(create_backup(config, args.output), ensure_ascii=False))
@@ -291,7 +400,7 @@ def _run_action(args) -> int:
                     print(json.dumps(page if args.page else page["events"], ensure_ascii=False, indent=2))
             elif args.command == "export":
                 from content_intelligence.services import publish_exports
-                publish_exports(config, args.dataset, [args.format])
+                publish_exports(config, args.dataset, [args.format], force=args.force)
                 print(str(resolve_data_root(config) / "exports" / args.dataset / f"manifest.{args.format}.json"))
             elif args.command == "snapshot":
                 _snapshot(store, args.output, args.history)

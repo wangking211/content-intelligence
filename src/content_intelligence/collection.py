@@ -84,6 +84,8 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                 job["discovered"] += len(candidates)
                 failed_before = job["failed"]
                 candidate_retries = []
+                failed_candidates = list((checkpoint or {}).get("failed_candidates", []))
+                max_candidate_retries = int(policy.get("max_candidate_retries", 5))
                 for candidate_index, candidate in enumerate(candidates):
                     if time.monotonic() - started >= total_budget:
                         budget_hit = True
@@ -101,10 +103,22 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                         job["failed"] += 1
                         job["error_codes"].append("STORAGE_FAILED")
                         stored = False
+                    except ValueError:
+                        job["failed"] += 1
+                        job["error_codes"].append("INVALID_CONTENT_ITEM")
+                        stored = False
                     if not stored:
                         stats_code = 1
                         if provider_name in {"native_rss", "rsshub"}:
-                            candidate_retries.append(asdict(candidate))
+                            retry_attempt = int(getattr(candidate, "retry_attempt", 0)) + 1
+                            failure = {"candidate": {**asdict(candidate), "retry_attempt": retry_attempt},
+                                       "attempts": retry_attempt,
+                                       "error_code": job.get("error_codes", ["COLLECTION_FAILED"])[-1],
+                                       "failed_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}
+                            if retry_attempt >= max_candidate_retries:
+                                failed_candidates.append(failure)
+                            else:
+                                candidate_retries.append(failure["candidate"])
                 if feed_result and feed_result.error_code:
                     discovery_failed = True
                     job["failed"] += 1
@@ -119,23 +133,37 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                     stats_code = 1
                 source_failed = job["failed"] > failed_before
                 can_advance = not discovery_failed and not candidate_list_truncated
+                checkpoint_capacity_failed = False
                 if can_advance and (cursor or candidate_retries):
                     if candidate_retries and provider_name in {"native_rss", "rsshub"}:
                         cursor = {**(cursor or {}),
                                   "retry_candidates": candidate_retries + (cursor or {}).get("retry_candidates", [])}
+                    if failed_candidates and provider_name in {"native_rss", "rsshub"}:
+                        if len(failed_candidates) > 1000:
+                            job["failed"] += 1
+                            job["error_codes"].append("FAILED_CANDIDATE_CAPACITY")
+                            checkpoint_capacity_failed = True
+                        else:
+                            cursor = {**(cursor or {}), "failed_candidates": failed_candidates[-1000:]}
                     encoded_cursor = json.dumps(cursor, sort_keys=True)
                     if len(encoded_cursor.encode("utf-8")) > 2_000_000:
                         job["failed"] += 1
                         job["error_codes"].append("CHECKPOINT_TOO_LARGE")
                         stats_code = 1
-                    else:
+                        checkpoint_capacity_failed = True
+                    elif not checkpoint_capacity_failed:
                         store.checkpoint(checkpoint_key, encoded_cursor)
-                elif cursor and not source_failed:
+                elif cursor and not source_failed and not checkpoint_capacity_failed:
                     store.checkpoint(checkpoint_key, json.dumps(cursor, sort_keys=True))
+                continuation_pending = bool(cursor and cursor.get("continuation"))
+                retry_pending = bool(cursor and cursor.get("retry_candidates"))
                 job.setdefault("source_results", []).append({"source_id": source["id"],
                     "http_status": feed_result.status_code if feed_result else None,
                     "discovered": len(candidates), "failed": job["failed"] - failed_before,
-                    "continuation_pending": bool(cursor and (cursor.get("continuation") or cursor.get("retry_candidates"))),
+                    "continuation_pending": continuation_pending,
+                    "retry_pending": retry_pending,
+                    "failed_candidate_count": len(cursor.get("failed_candidates", [])) if cursor else 0,
+                    "source_state": "failed" if discovery_failed or (source_failed and not retry_pending) else "retry_pending" if retry_pending else "continuation_pending" if continuation_pending else "complete",
                     "snapshot_changed": bool(cursor and cursor.get("snapshot_changed")),
                     "status": "partial" if source_failed else "ok"})
                 persist_job()

@@ -47,6 +47,7 @@ class Storage(Protocol):
     def change_page(self, after_sequence: int = 0, limit: int = 100) -> dict[str, Any]: ...
     def compact_changes(self, retain_after_sequence: int) -> int: ...
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]: ...
+    def has_membership(self, dataset: str, identity: str) -> bool: ...
     def close(self) -> None: ...
 
 
@@ -268,6 +269,11 @@ class FileStorage:
 
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]:
         return self.query(dataset, limit=1_000_000, history=history)
+
+    def has_membership(self, dataset: str, identity: str) -> bool:
+        if self.indexed:
+            return identity in self._catalog()["datasets"].get(dataset, {})
+        return (self.root / "datasets" / dataset / "items" / identity / "latest.json").is_file()
 
     def close(self) -> None:
         if self._lock:
@@ -668,6 +674,9 @@ class SQLiteStorage:
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]:
         return self.query(dataset, limit=1_000_000, history=history)
 
+    def has_membership(self, dataset: str, identity: str) -> bool:
+        return self.db.execute("SELECT 1 FROM dataset_items WHERE dataset=? AND identity=?", (dataset, identity)).fetchone() is not None
+
     def close(self) -> None:
         self.db.close()
         if self._lock:
@@ -773,6 +782,9 @@ class HybridStorage:
 
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]:
         return self.index.export(dataset, history)
+
+    def has_membership(self, dataset: str, identity: str) -> bool:
+        return self.index.has_membership(dataset, identity)
 
     def close(self) -> None:
         self.index.close()

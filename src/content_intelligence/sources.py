@@ -47,6 +47,7 @@ class Candidate:
     item_type: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     assets: list[dict[str, Any]] = field(default_factory=list)
+    retry_attempt: int = 0
 
 
 class CollectionError(RuntimeError):

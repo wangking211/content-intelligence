@@ -324,8 +324,8 @@ def _count_jobs(config: dict[str, Any], dataset: str | None) -> int:
     return total
 
 
-def publish_exports(config: dict[str, Any], dataset: str, formats: list[str] | None = None):
-    return publish_dataset_exports(config, dataset, formats)
+def publish_exports(config: dict[str, Any], dataset: str, formats: list[str] | None = None, *, force: bool = False):
+    return publish_dataset_exports(config, dataset, formats, force=force)
 
 
 def providers(config: dict[str, Any]) -> dict[str, str]:
