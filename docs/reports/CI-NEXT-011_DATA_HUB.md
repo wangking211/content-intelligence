@@ -10,7 +10,7 @@ Implemented the detached Data Hub contract on existing immutable exports and the
 
 | Gate | Status | Evidence / remaining work |
 | --- | --- | --- |
-| A01 CI + wheel environments | PARTIAL | Local Python 3.12 full suite and wheel build pass. Linux/Windows CI workflow evidence and a second supported Python environment still need a release run. |
+| A01 CI + wheel environments | PARTIAL | Local Python 3.12 full suite and wheel build pass. Initial GitHub Actions run 25 exposed a test-harness import-path issue on Linux/Windows; the path-based loader fix is in the follow-up commit. Confirm the new run before release promotion. |
 | A02 catalog / manifest validation | PASS | Versioned schemas; independent reader checks catalog/store binding, manifest hash/size, artifact path/hash/size and rejects tampering. |
 | A03 snapshot + CDC watermark | PASS | SQLite read transaction supplies rows and fixed high-water; immutable segment records `from`, `to`, high-water, minimum, store id, and chain link. File mode is snapshot-only and uses a snapshot fingerprint. Full resync refuses mismatched SQLite dataset watermarks. |
 | A04 copied-directory, no CI installation | PASS | Subprocess test reads a copied `exports` directory using `examples/read_exports.py`; consumer implementation imports only stdlib. |
@@ -56,4 +56,4 @@ Implemented the detached Data Hub contract on existing immutable exports and the
 
 - Synthetic benchmark sample output: `docs/reports/CI-NEXT-011_DATA_HUB_BENCHMARK_500.json`.
 - Test fixtures are generated in pytest temporary directories. Benchmark data was generated under the ignored local path `.tmp-benchmark` and is not a production sample.
-- CI workflow result is not available from this local run; check the GitHub Actions result after push before promoting the release status.
+- Initial pushed CI run: GitHub Actions run 47528568891; its test failure and correction are recorded at A01. Check the follow-up run before promoting the release status.

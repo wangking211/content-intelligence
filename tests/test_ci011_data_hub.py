@@ -138,7 +138,11 @@ def test_resync_does_not_clear_until_snapshots_match_change_watermark(tmp_path):
 
 
 def test_detached_reader_rejects_catalog_path_traversal_and_artifact_tampering(tmp_path):
-    from examples import read_exports
+    path = Path(__file__).resolve().parents[1] / "examples" / "read_exports.py"
+    spec = importlib.util.spec_from_file_location("ci011_reader", path)
+    read_exports = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = read_exports
+    spec.loader.exec_module(read_exports)
 
     config = {"_config_dir": str(tmp_path),
               "storage": {"mode": "sqlite", "root": str(tmp_path / "data"), "sqlite": "index.sqlite"},
