@@ -182,7 +182,16 @@ def test_writer_lock_releases_when_process_is_killed(tmp_path):
     finally:
         process.terminate()
         process.wait(timeout=5)
-    store = FileStorage(root)
+    # Windows releases byte-range locks asynchronously after process teardown.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            store = FileStorage(root)
+            break
+        except StorageError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
     store.close()
 
 

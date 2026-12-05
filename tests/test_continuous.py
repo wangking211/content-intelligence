@@ -118,7 +118,17 @@ run_once(config, collect_fn=slow)
         return {"job_id": kwargs["job_id"], "dataset": dataset_id, "discovered": 0,
                 "inserted": 0, "updated": 0, "unchanged": 0, "skipped": 0,
                 "failed": 0, "error_codes": []}, 0
-    run_once(config, datetime.now(timezone.utc), succeed)
+    # A killed process releases its OS lock immediately on POSIX; Windows may
+    # complete byte-range lock teardown asynchronously, so bound the recovery.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            run_once(config, datetime.now(timezone.utc), succeed)
+            break
+        except StorageError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
     statuses = [job["status"] for job in list_jobs(config)]
     assert "interrupted" in statuses and "succeeded" in statuses
 

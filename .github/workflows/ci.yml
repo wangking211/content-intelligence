@@ -15,7 +15,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install -e . pytest
+      # The suite exercises the optional Web adapter; the packaged base-only
+      # installation is verified separately by verify_package_install.py.
+      - run: python -m pip install -e ".[web]" pytest httpx2
       - name: Compile Python and validate workbench JavaScript
         run: |
           python -m compileall -q src examples scripts

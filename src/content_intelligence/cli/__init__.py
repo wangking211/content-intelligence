@@ -208,7 +208,9 @@ def _run_action(args) -> int:
             previous = {}
             def request_stop(_signum, _frame):
                 stop.set()
-            for sig in (signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT)):
+            stop_signals = [signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT),
+                            getattr(signal, "SIGBREAK", signal.SIGINT)]
+            for sig in dict.fromkeys(stop_signals):
                 try:
                     previous[sig] = signal.signal(sig, request_stop)
                 except (ValueError, OSError):
