@@ -1,0 +1,121 @@
+"""Immutable collection exports with an atomic manifest pointer."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from content_intelligence.config import resolve_data_root
+from content_intelligence.storage import open_storage
+
+
+def _atomic_bytes(path: Path, body: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".export-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _snapshot_bytes(rows: list[dict[str, Any]], store) -> bytes:
+    fd, name = tempfile.mkstemp(prefix=".snapshot-", suffix=".sqlite")
+    os.close(fd)
+    try:
+        db = sqlite3.connect(name)
+        db.executescript("""
+            CREATE TABLE content_items(id TEXT,revision INTEGER,type TEXT,title TEXT,source_url TEXT,payload TEXT,PRIMARY KEY(id,revision));
+            CREATE TABLE dataset_items(dataset TEXT,id TEXT,revision INTEGER,PRIMARY KEY(dataset,id));
+            CREATE TABLE content_assets(id TEXT,revision INTEGER,path TEXT,mime TEXT,sha256 TEXT,size_bytes INTEGER,rights_status TEXT,content BLOB,PRIMARY KEY(id,revision,path));
+            CREATE VIEW v_content_items_v1 AS SELECT id,revision,type,title,source_url FROM content_items;
+            CREATE VIEW v_content_assets_v1 AS SELECT id,revision,path,mime,sha256,size_bytes,rights_status,content FROM content_assets;
+        """)
+        db.executemany("INSERT INTO content_items VALUES(?,?,?,?,?,?)", [
+            (row["id"], row["revision"], row["type"], row["title"], row["source"]["url"], json.dumps(row, ensure_ascii=False))
+            for row in rows])
+        db.executemany("INSERT INTO dataset_items VALUES(?,?,?)", [(store._export_dataset, row["id"], row["revision"]) for row in rows])
+        assets = []
+        raw_db = getattr(store, "db", None) or getattr(getattr(store, "index", None), "db", None)
+        root = getattr(store, "root", None)
+        for row in rows:
+            for asset in row.get("assets", []):
+                content = None
+                if raw_db is not None:
+                    found = raw_db.execute("SELECT content FROM content_assets WHERE identity=? AND revision=? AND path=?",
+                                           (row["id"], row["revision"], asset["path"])).fetchone()
+                    content = found[0] if found else None
+                if content is None and root is not None:
+                    path = (root / asset["path"]).resolve()
+                    if path.is_relative_to(root.resolve()) and path.is_file():
+                        content = path.read_bytes()
+                assets.append((row["id"], row["revision"], asset["path"], asset["mime"], asset["sha256"],
+                               asset["size_bytes"], asset["rights_status"], content))
+        db.executemany("INSERT INTO content_assets VALUES(?,?,?,?,?,?,?,?)", assets)
+        db.commit()
+        db.close()
+        return Path(name).read_bytes()
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
+                            formats: list[str] | None = None) -> dict[str, str]:
+    options = config.get("exports", {})
+    formats = formats or options.get("formats", ["jsonl", "markdown", "sqlite"])
+    root = resolve_data_root(config)
+    store = open_storage(config["storage"]["mode"], root,
+                         root / config["storage"].get("sqlite", "index.sqlite"), read_only=True,
+                         max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+    try:
+        rows = store.export(dataset_id, history=False)
+        store._export_dataset = dataset_id
+        configured_dataset = next((d for d in config.get("datasets", []) if d.get("id") == dataset_id), {})
+        cursor = {}
+        for source in configured_dataset.get("sources", []):
+            checkpoint = store.get_checkpoint(f"{dataset_id}--{source['id']}")
+            if checkpoint:
+                try:
+                    cursor[source["id"]] = json.loads(checkpoint)
+                except json.JSONDecodeError:
+                    cursor[source["id"]] = {"state": "invalidated"}
+        target_dir = root / "exports" / dataset_id
+        result = {}
+        for fmt in formats:
+            generation = str(uuid.uuid4())
+            if fmt == "jsonl":
+                body = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows).encode("utf-8")
+            elif fmt == "markdown":
+                lines = []
+                for row in rows:
+                    title = str(row["title"]).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]").replace("\n", " ")
+                    url = str(row["source"]["url"]).replace("(", "%28").replace(")", "%29")
+                    lines.append(f"- [{title}]({url})")
+                body = ("\n".join(lines) + "\n").encode("utf-8")
+            elif fmt == "sqlite":
+                body = _snapshot_bytes(rows, store)
+            else:
+                raise ValueError(f"unsupported export format: {fmt}")
+            suffix = "sqlite" if fmt == "sqlite" else fmt
+            generation_path = target_dir / f"generation-{generation}.{suffix}"
+            _atomic_bytes(generation_path, body)
+            manifest = {"schema_version": "1.0", "generation": generation,
+                        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                        "cursor": cursor, "count": len(rows), "sha256": hashlib.sha256(body).hexdigest(),
+                        "format": fmt, "artifact": generation_path.name}
+            manifest_path = target_dir / f"manifest.{fmt}.json"
+            # Manifest is the commit pointer; failures before this atomic replace keep its old generation.
+            _atomic_bytes(manifest_path, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            result[fmt] = generation
+        return result
+    finally:
+        store.close()

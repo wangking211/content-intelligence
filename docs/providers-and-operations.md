@@ -77,6 +77,50 @@ All binary/text assets are streamed to a temporary file, fsynced, checked agains
 
 ## Service checks and evidence limits
 
+## Continuous collection and exports
+
+The runner is a single serial foreground process. Preserve existing `interval_seconds`, or use a source/dataset `schedule` override. At one level configure only one cadence: `schedule.interval` is seconds, or `schedule.daily` is local `HH:MM` with an IANA `timezone`. A source cadence replaces its dataset cadence. Repeated DST wall times choose the first occurrence; a wall time inside a spring-forward gap moves to the first valid minute. On Windows, missing zoneinfo data produces an explicit message to install the optional `tzdata` package yourself.
+
+```yaml
+datasets:
+  - id: ai-news
+    enabled: true
+    schedule: {interval: 1800, timezone: UTC}
+    sources:
+      - id: one-feed
+        type: rss
+        provider: native_rss
+        url: https://example.org/feed.xml
+        schedule: {daily: '07:30', timezone: America/Los_Angeles}
+```
+
+Use `ci run --config config.yaml --once` to execute only due sources, or `ci run --config config.yaml` for the foreground loop. `ci jobs --config config.yaml --dataset ai-news --json` lists persisted runs; `ci status` includes per-source due time, last success and last error. `ci doctor --probe` checks the data/jobs directory, write access, scheduler lock and configured provider readiness. `Ctrl+C`/SIGTERM stops after the current bounded source attempt. The scheduler is serial. A second scheduler is rejected by the OS lock; a manual `ci collect` racing a scheduled writer gets the existing single-writer conflict and can be retried. Jobs persist as JSON records under `storage.root/jobs`; retention removes only old job JSON files (90 days by default), never assets. Lifecycle logs are structured JSON with rotation.
+
+The legacy `policy.max_concurrency` setting is retained for configuration compatibility; it does not enable parallel collection. The scheduler never runs overlapping sources.
+
+Failure retries are persisted with exponential backoff and jitter. A numeric or HTTP-date `Retry-After` is honored for 429; 401/403 and policy denials enter the configured cooldown. Max candidate count and total source-run budget bound normal shutdown time. Checkpoints advance only after that source finishes without item errors, so interrupted work may be retried idempotently; this is at-least-once behavior, not exactly-once.
+
+When `exports.on_collection` is true, successful or partial source runs publish configured JSONL, Markdown and SQLite artifacts as immutable generations. Each artifact is hashed and the manifest pointer is replaced last; failed publication keeps the prior pointer. Generations are retained indefinitely so external consumers are not broken by automatic cleanup. `ci changes --config config.yaml --after 0 --limit 100` pages the existing SQLite outbox; consumers persist their own last sequence and replaying a page is safe. The outbox records item revisions only: membership changes and deletion/tombstones are not complete CDC. File storage uses complete immutable generations and must be diffed by the consumer.
+
+For Windows Task Scheduler, create a task as the unprivileged collection account with Program `ci`, arguments `run --config E:\path\config.yaml`, and Start in set to the application directory. For Linux, a user service can run the same foreground process:
+
+```ini
+# ~/.config/systemd/user/content-intelligence.service
+[Unit]
+Description=Content Intelligence collection
+[Service]
+Type=simple
+WorkingDirectory=%h/content-intelligence
+ExecStart=%h/.local/bin/ci run --config %h/content-intelligence/config.yaml
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+```
+
+These are operator examples only; the package does not install OS tasks or services.
+
 `ci doctor --probe --json` reports optional providers as `available`, `unavailable`, `not_probed`, or `unsupported`. A successful fixture test validates the adapter contract only; it is not evidence that a deployed service is available, correctly isolated, or compatible with a pinned release.
 
 At the CI-NEXT-004 run, Docker, Agent Reach, and yt-dlp executables were absent; no operator RSSHub/Crawl4AI endpoint or credentials were provided. Therefore live optional-provider checks, service version pins, real video samples, and deployment egress tests are blocked. The task implementation does not install these programs. An operator should pin/install them independently, configure authorized endpoints/channels, then rerun `ci doctor --probe` and a small permitted collection. Do not treat the Crawl4AI `network_isolation` configuration flag as proof of actual network isolation.

@@ -29,6 +29,7 @@ class Storage(Protocol):
     def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False) -> list[dict[str, Any]]: ...
     def checkpoint(self, source_id: str, value: str) -> None: ...
     def get_checkpoint(self, source_id: str) -> str | None: ...
+    def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]: ...
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]: ...
     def close(self) -> None: ...
 
@@ -218,6 +219,9 @@ class FileStorage:
     def get_checkpoint(self, source_id: str) -> str | None:
         path = self.root / "checkpoints" / f"{source_id}.json"
         return json.loads(path.read_text(encoding="utf-8")).get("cursor") if path.is_file() else None
+
+    def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        raise StorageError("file storage uses immutable full generations; incremental sequence changes are SQLite-only")
 
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]:
         return self.query(dataset, limit=1_000_000, history=history)
@@ -465,6 +469,19 @@ class SQLiteStorage:
         row = self.db.execute("SELECT cursor FROM checkpoints WHERE source_id=?", (source_id,)).fetchone()
         return row[0] if row else None
 
+    def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        rows = self.db.execute("""SELECT c.sequence,c.identity,c.revision,c.operation,i.payload,
+            (SELECT group_concat(dataset, ',') FROM (SELECT dataset FROM dataset_items d WHERE d.identity=c.identity ORDER BY dataset))
+            FROM change_outbox c JOIN items i ON i.identity=c.identity AND i.revision=c.revision
+            WHERE c.sequence>? ORDER BY c.sequence LIMIT ?""", (after_sequence, limit)).fetchall()
+        return [{"sequence": row[0], "id": row[1], "revision": row[2], "operation": row[3],
+                 "content": json.loads(row[4]), "current_datasets": row[5].split(",") if row[5] else []}
+                for row in rows]
+
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]:
         return self.query(dataset, limit=1_000_000, history=history)
 
@@ -545,6 +562,9 @@ class HybridStorage:
 
     def get_checkpoint(self, source_id: str) -> str | None:
         return self.index.get_checkpoint(source_id)
+
+    def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        return self.index.changes(after_sequence, limit)
 
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]:
         return self.index.export(dataset, history)

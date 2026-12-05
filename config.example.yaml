@@ -18,10 +18,21 @@ policy:
   media_download: false
   respect_source_permissions: true
   allow_fulltext_when_permitted: true
+scheduler:
+  max_attempts: 5
+  retry_base_seconds: 30
+  retry_max_seconds: 3600
+  cooldown_seconds: 3600
+  jitter_fraction: 0.1
+  poll_seconds: 30
+  job_retention_days: 90
+exports:
+  on_collection: true
+  formats: [jsonl, markdown, sqlite]
 datasets:
   - id: ai-news
     interval_seconds: 1800
     sources: [] # 填写已核实并允许使用的 RSS URL
   - id: ai-video
-    interval_seconds: 21600
+    schedule: {daily: '04:30', timezone: Asia/Shanghai}
     sources: [] # 显式授权字幕需 rights_status: permitted、permission_basis、include_subtitles: true

@@ -50,9 +50,10 @@ class Candidate:
 
 
 class CollectionError(RuntimeError):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, retry_after_seconds: float | None = None):
         super().__init__(message)
         self.code = code
+        self.retry_after_seconds = retry_after_seconds
 
 
 class SafeHTTPClient:
@@ -217,7 +218,8 @@ class NativeRSSProvider:
             if latest.status == "not_modified":
                 return [], checkpoint or {}, latest
             if latest.status != "ok":
-                raise CollectionError(latest.error_code or "UNAVAILABLE", latest.message or "feed request failed")
+                raise CollectionError(latest.error_code or "UNAVAILABLE", latest.message or "feed request failed",
+                                      _retry_after_seconds(latest.headers.get("retry-after")))
             page_items, next_link = _parse_feed(latest.body, next_url)
             candidates.extend(page_items)
             if not next_link:
@@ -432,3 +434,18 @@ def _retry_delay(value: str | None, attempt: int) -> float | None:
             except (TypeError, ValueError, OverflowError):
                 pass
     return min(2 ** attempt, 3.0)
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return max(0.0, (when - datetime.now(when.tzinfo)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None

@@ -5,6 +5,7 @@ import json
 import sqlite3
 import tempfile
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,47 +15,77 @@ from urllib.parse import urlsplit
 from content_intelligence.config import ConfigError, resolve_data_root
 from content_intelligence.content_item import normalize_utc_timestamp, validate_content_item
 from content_intelligence.optional_providers import ProviderRegistry
-from content_intelligence.sources import Candidate, CollectionError
+from content_intelligence.sources import Candidate, CollectionError, _retry_after_seconds
 from content_intelligence.storage import StorageError, open_storage
 
 
-def collect_dataset(config: dict[str, Any], dataset_id: str) -> tuple[dict[str, Any], int]:
+def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | None = None,
+                    selected_source_ids: set[str] | None = None,
+                    clear_checkpoints: set[str] | None = None, on_update=None) -> tuple[dict[str, Any], int]:
     dataset = next((d for d in config["datasets"] if d["id"] == dataset_id), None)
     if dataset is None:
         raise ConfigError(f"unknown dataset: {dataset_id}")
-    job = {"job_id": str(uuid.uuid4()), "dataset": dataset_id, "discovered": 0,
+    job = {"job_id": job_id or str(uuid.uuid4()), "dataset": dataset_id, "status": "running",
+           "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+           "discovered": 0,
            "inserted": 0, "updated": 0, "unchanged": 0, "skipped": 0, "failed": 0,
            "error_codes": []}
     policy = config.get("policy", {})
     stats_code = 0
+    started = time.monotonic()
+    source_count_limit = policy.get("max_candidates_per_source", 500)
+    total_budget = policy.get("max_collection_seconds", 300)
     root = resolve_data_root(config)
     store = open_storage(config["storage"]["mode"], root,
                          root / config["storage"].get("sqlite", "index.sqlite"),
                          max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+    job_path = root / "jobs" / f"{job['job_id']}.json"
+    def persist_job():
+        _atomic_write(job_path, json.dumps(job, ensure_ascii=False, indent=2) + "\n")
+        if on_update:
+            on_update(job)
     try:
+        persist_job()
         for source in dataset.get("sources", []):
+            if selected_source_ids is not None and source["id"] not in selected_source_ids:
+                continue
             provider_name = source["provider"]
             provider_cfg = config.get("providers", {}).get(provider_name, {"enabled": True})
             if source.get("enabled", True) is False or provider_cfg.get("enabled", False) is False:
                 job["skipped"] += 1
                 job.setdefault("source_results", []).append({"source_id": source["id"], "status": "SKIPPED_DISABLED"})
+                persist_job()
                 continue
             try:
+                job["source_id"] = source["id"]
+                persist_job()
                 provider_settings = {**config.get("providers", {}),
                     provider_name: {**provider_cfg, "allow_hosts": sorted(set(provider_cfg.get("allow_hosts", [])) | set(source.get("allow_hosts", [])))}}
                 provider = ProviderRegistry(provider_settings, policy).create(provider_name)
                 checkpoint_key = f"{dataset_id}--{source['id']}"
+                if clear_checkpoints and checkpoint_key in clear_checkpoints:
+                    store.checkpoint(checkpoint_key, "{}")
                 checkpoint_text = store.get_checkpoint(checkpoint_key)
                 checkpoint = json.loads(checkpoint_text) if checkpoint_text else None
                 candidates, cursor, feed_result = provider.discover(source, checkpoint)
+                if len(candidates) > source_count_limit:
+                    candidates = candidates[:source_count_limit]
+                    budget_hit = True
+                else:
+                    budget_hit = False
                 job["discovered"] += len(candidates)
                 failed_before = job["failed"]
                 for candidate in candidates:
+                    if time.monotonic() - started >= total_budget:
+                        budget_hit = True
+                        break
                     try:
                         stored = _store_candidate(store, dataset_id, source, provider, candidate, policy, job)
                     except CollectionError as exc:
                         job["failed"] += 1
                         job["error_codes"].append(exc.code)
+                        if exc.retry_after_seconds is not None:
+                            job["retry_after_seconds"] = exc.retry_after_seconds
                         stored = False
                     except (StorageError, OSError, sqlite3.Error):
                         job["failed"] += 1
@@ -65,6 +96,13 @@ def collect_dataset(config: dict[str, Any], dataset_id: str) -> tuple[dict[str, 
                 if feed_result and feed_result.error_code:
                     job["failed"] += 1
                     job["error_codes"].append(feed_result.error_code)
+                    retry_after = _retry_after_seconds(feed_result.headers.get("retry-after"))
+                    if retry_after is not None:
+                        job["retry_after_seconds"] = retry_after
+                    stats_code = 1
+                if budget_hit:
+                    job["failed"] += 1
+                    job["error_codes"].append("COLLECTION_BUDGET_EXCEEDED")
                     stats_code = 1
                 source_failed = job["failed"] > failed_before
                 if cursor and not source_failed:
@@ -73,14 +111,31 @@ def collect_dataset(config: dict[str, Any], dataset_id: str) -> tuple[dict[str, 
                     "http_status": feed_result.status_code if feed_result else None,
                     "discovered": len(candidates), "failed": job["failed"] - failed_before,
                     "status": "partial" if source_failed else "ok"})
+                persist_job()
             except CollectionError as exc:
                 job["failed"] += 1
                 stats_code = 1
                 job["error_codes"].append(exc.code)
+                if exc.retry_after_seconds is not None:
+                    job["retry_after_seconds"] = exc.retry_after_seconds
                 job.setdefault("source_results", []).append({"source_id": source["id"], "status": "failed", "error_code": exc.code})
+                persist_job()
     finally:
         store.close()
-    _atomic_write(root / "jobs" / f"{job['job_id']}.json", json.dumps(job, ensure_ascii=False, indent=2) + "\n")
+    skipped_only = job["skipped"] > 0 and not any(job.get(field, 0) for field in ("discovered", "inserted", "updated", "unchanged", "failed"))
+    job["status"] = "partial" if job["failed"] else "skipped" if skipped_only else "succeeded"
+    job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    exports = config.get("exports", {})
+    if exports.get("on_collection") is True and job["status"] in {"succeeded", "partial"}:
+        try:
+            from content_intelligence.exports import publish_dataset_exports
+            job["export_generations"] = publish_dataset_exports(config, dataset_id)
+        except Exception:
+            job["failed"] += 1
+            job["error_codes"].append("EXPORT_FAILED")
+            job["status"] = "partial"
+            stats_code = 1
+    persist_job()
     return job, stats_code
 
 
@@ -119,6 +174,9 @@ def _store_candidate(store, dataset_id: str, source: dict[str, Any], provider: A
         if result.status != "ok":
             job["failed"] += 1
             job["error_codes"].append(result.error_code or "UNAVAILABLE")
+            retry_after = _retry_after_seconds(result.headers.get("retry-after"))
+            if retry_after is not None:
+                job["retry_after_seconds"] = retry_after
             return False
         # The discovered publisher URL is authoritative; never promote a provider endpoint or
         # provider-returned redirect URL into the public source identity.

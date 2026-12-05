@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 import yaml
 from content_intelligence.content_item import canonicalize_url
+from content_intelligence.scheduling import effective_schedule
 
 
 class ConfigError(ValueError):
@@ -120,6 +121,27 @@ def validate_config(data: dict[str, Any]) -> None:
         raise ConfigError("policy.permission_basis is required for permitted_fulltext")
     if policy.get("media_download", False) is not False:
         raise ConfigError("policy.media_download must remain false; this release does not download media")
+    _positive_int(policy.get("max_candidates_per_source", 500), "policy.max_candidates_per_source")
+    _positive_int(policy.get("max_collection_seconds", 300), "policy.max_collection_seconds")
+    scheduler = data.get("scheduler", {})
+    if not isinstance(scheduler, dict):
+        raise ConfigError("scheduler must be a mapping")
+    scheduler_fields = {"max_attempts", "retry_base_seconds", "retry_max_seconds", "cooldown_seconds", "jitter_fraction", "poll_seconds", "job_retention_days"}
+    if set(scheduler) - scheduler_fields:
+        raise ConfigError(f"scheduler has unknown option(s): {', '.join(sorted(set(scheduler) - scheduler_fields))}")
+    for key in ("max_attempts", "retry_base_seconds", "retry_max_seconds", "cooldown_seconds", "poll_seconds", "job_retention_days"):
+        if key in scheduler:
+            _positive_int(scheduler[key], f"scheduler.{key}")
+    if "jitter_fraction" in scheduler and (isinstance(scheduler["jitter_fraction"], bool) or not isinstance(scheduler["jitter_fraction"], (int, float)) or not 0 <= scheduler["jitter_fraction"] <= 1):
+        raise ConfigError("scheduler.jitter_fraction must be a number from 0 through 1")
+    exports = data.get("exports", {})
+    if not isinstance(exports, dict) or set(exports) - {"on_collection", "formats"}:
+        raise ConfigError("exports must contain only on_collection and formats")
+    if "on_collection" in exports and not isinstance(exports["on_collection"], bool):
+        raise ConfigError("exports.on_collection must be boolean")
+    if "formats" in exports and (not isinstance(exports["formats"], list) or not exports["formats"]
+                                  or set(exports["formats"]) - {"jsonl", "markdown", "sqlite"}):
+        raise ConfigError("exports.formats must be a non-empty list of jsonl, markdown, sqlite")
     for key in ("respect_source_permissions", "allow_fulltext_when_permitted"):
         if key in policy and not isinstance(policy[key], bool):
             raise ConfigError(f"policy.{key} must be boolean")
@@ -132,13 +154,20 @@ def validate_config(data: dict[str, Any]) -> None:
         where = f"datasets[{index}]"
         if not isinstance(dataset, dict):
             raise ConfigError(f"{where} must be a mapping")
+        extra_dataset = set(dataset) - {"id", "enabled", "interval_seconds", "schedule", "sources"}
+        if extra_dataset:
+            raise ConfigError(f"{where} has unknown option(s): {', '.join(sorted(extra_dataset))}")
         dataset_id = dataset.get("id")
         _validate_slug(dataset_id, f"{where}.id")
         if dataset_id in dataset_ids:
             raise ConfigError(f"duplicate {where}.id: {dataset_id}")
         dataset_ids.add(dataset_id)
+        if "enabled" in dataset and not isinstance(dataset["enabled"], bool):
+            raise ConfigError(f"{where}.enabled must be boolean")
         if "interval_seconds" in dataset:
             _positive_int(dataset["interval_seconds"], f"{where}.interval_seconds")
+        if "schedule" in dataset:
+            effective_schedule(dataset, {})
         sources = dataset.get("sources", [])
         if not isinstance(sources, list):
             raise ConfigError(f"{where}.sources must be a list")
@@ -147,7 +176,7 @@ def validate_config(data: dict[str, Any]) -> None:
             source_where = f"{where}.sources[{source_index}]"
             if not isinstance(source, dict):
                 raise ConfigError(f"{source_where} must be a mapping")
-            source_fields = {"id", "type", "url", "provider", "enabled", "interval_seconds", "allow_hosts",
+            source_fields = {"id", "type", "url", "provider", "enabled", "interval_seconds", "schedule", "allow_hosts",
                              "route", "title", "platform", "rights_status", "rights_notes", "permission_basis",
                              "publisher_url", "item_type", "include_subtitles", "subtitle_languages"}
             extra_source = set(source) - source_fields
@@ -171,6 +200,8 @@ def validate_config(data: dict[str, Any]) -> None:
                 raise ConfigError(f"{source_where}.enabled must be boolean")
             if "interval_seconds" in source:
                 _positive_int(source["interval_seconds"], f"{source_where}.interval_seconds")
+            if "schedule" in source or "interval_seconds" in source:
+                effective_schedule(dataset, source)
             if "item_type" in source and (not isinstance(source["item_type"], str) or source["item_type"] not in {"article", "webpage", "video", "audio", "social_post", "repository", "document", "other"}):
                 raise ConfigError(f"{source_where}.item_type is not a supported ContentItem type")
             if "include_subtitles" in source and not isinstance(source["include_subtitles"], bool):

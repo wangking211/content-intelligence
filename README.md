@@ -12,6 +12,9 @@ python -m venv .venv
 python -m pip install -e .
 ci init --config config.yaml
 ci doctor --config config.yaml --json
+ci run --config config.yaml --once
+ci jobs --config config.yaml --json
+ci status --config config.yaml --dataset ai-news
 ci collect --config config.yaml --dataset ai-news --once --json
 ci query --config config.yaml --dataset ai-news --type article --limit 20 --json
 ci export --config config.yaml --dataset ai-news --format jsonl
@@ -32,4 +35,4 @@ Exports publish immutable format-specific generations and a manifest pointer. Pe
 
 ## Scope
 
-Optional provider configuration, permissions, backup/restore notes, and live-verification limits are in [`docs/providers-and-operations.md`](docs/providers-and-operations.md). See `TASKS.md`, `ACCEPTANCE.md`, and `REPORT.md` for implementation and acceptance status. Live upstream/video acceptance, Linux/current remote CI evidence, migration against a supplied live database, tombstones, recurring scheduling, and sustained reliability evaluation remain outstanding.
+Continuous scheduling, provider permissions, backup/restore, and live-verification limits are in [`docs/providers-and-operations.md`](docs/providers-and-operations.md). `ci run` is a serial foreground loop; `ci run --once` processes only due sources. Existing interval configs remain valid; daily plans use IANA timezones. Job records and schedule state live under `storage.root/jobs`, with a single scheduler OS lock, rotating JSON logs, configurable job retention, and source checkpoints in the selected existing store. No separate runtime database or queue is introduced. SQLite/Hybrid expose consumer-owned outbox pagination through `ci changes`; File mode publishes immutable full generations. Live 24-hour and 7-day runs and current Linux CI remain outstanding.

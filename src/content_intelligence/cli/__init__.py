@@ -9,6 +9,8 @@ import sys
 import tempfile
 import uuid
 import hashlib
+import signal
+import threading
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
@@ -20,7 +22,8 @@ from content_intelligence.config import ConfigError, load_config, resolve_data_r
 from content_intelligence.collection import collect_dataset
 from content_intelligence.optional_providers import ProviderRegistry
 from content_intelligence.sources import CollectionError
-from content_intelligence.storage import StorageError, open_storage
+from content_intelligence.storage import StorageError, _SingleWriter, open_storage
+from content_intelligence.runner import list_jobs, run_forever, run_once, schedule_status
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -38,6 +41,18 @@ def _parser() -> argparse.ArgumentParser:
     collect.add_argument("--dataset", required=True)
     collect.add_argument("--once", action="store_true", required=True)
     collect.add_argument("--json", action="store_true")
+    run = sub.add_parser("run", help="run scheduled collection in the foreground")
+    run.add_argument("--config", default="config.yaml")
+    run.add_argument("--once", action="store_true", help="run due sources once and exit")
+    jobs = sub.add_parser("jobs", help="list persisted collection jobs")
+    jobs.add_argument("--config", default="config.yaml")
+    jobs.add_argument("--dataset")
+    jobs.add_argument("--json", action="store_true")
+    changes = sub.add_parser("changes", help="read a SQLite change_outbox page")
+    changes.add_argument("--config", default="config.yaml")
+    changes.add_argument("--after", type=int, default=0, help="consumer-owned last sequence")
+    changes.add_argument("--limit", type=int, default=100)
+    changes.add_argument("--json", action="store_true")
     for name in ("query", "status", "export"):
         command = sub.add_parser(name)
         command.add_argument("--config", default="config.yaml")
@@ -82,6 +97,27 @@ def _doctor(config_path: str, as_json: bool, probe: bool = False) -> int:
     try:
         config = load_config(config_path)
         root = resolve_data_root(config)
+        runner_status = {"data_root_exists": root.exists(), "jobs_dir_exists": (root / "jobs").exists(),
+                         "scheduler_lock": "not_probed"}
+        if probe:
+            root.mkdir(parents=True, exist_ok=True)
+            jobs_dir = root / "jobs"
+            jobs_dir.mkdir(parents=True, exist_ok=True)
+            runner_status["data_root_exists"] = root.is_dir()
+            runner_status["jobs_dir_exists"] = jobs_dir.is_dir()
+            try:
+                lock = _SingleWriter(jobs_dir / ".scheduler.lock")
+                lock.close()
+                runner_status["scheduler_lock"] = "available"
+            except StorageError:
+                runner_status["scheduler_lock"] = "busy"
+            try:
+                fd, probe_path = tempfile.mkstemp(prefix=".doctor-write-", dir=jobs_dir)
+                os.close(fd)
+                Path(probe_path).unlink(missing_ok=True)
+                runner_status["writable"] = True
+            except OSError:
+                runner_status["writable"] = False
         provider_results = {}
         configured_providers = config.get("providers", {})
         for name in ("native_rss", "http", "rsshub", "crawl4ai", "agent_reach", "yt_dlp"):
@@ -102,7 +138,7 @@ def _doctor(config_path: str, as_json: bool, probe: bool = False) -> int:
                 provider_results[name] = {"enabled": True, "status": "unavailable", "error_code": "UNAVAILABLE"}
         result = {"ok": True, "config": str(Path(config_path).expanduser().resolve()),
                   "storage_mode": config["storage"]["mode"], "data_root": str(root),
-                  "datasets": len(config["datasets"]),
+                  "datasets": len(config["datasets"]), "runner": runner_status,
                   "providers": provider_results}
         if as_json:
             print(json.dumps(result, ensure_ascii=False))
@@ -122,6 +158,28 @@ def _run_action(args) -> int:
             result, code = collect_dataset(config, args.dataset)
             print(json.dumps(result, ensure_ascii=False))
             return code
+        if args.command == "jobs":
+            print(json.dumps(list_jobs(config, args.dataset), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "run":
+            if args.once:
+                jobs = run_once(config)
+                print(json.dumps(jobs, ensure_ascii=False))
+                return 1 if any(job.get("status") in {"failed", "partial"} for job in jobs) else 0
+            stop = threading.Event()
+            previous = {}
+            def request_stop(_signum, _frame):
+                stop.set()
+            for sig in (signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT)):
+                try:
+                    previous[sig] = signal.signal(sig, request_stop)
+                except (ValueError, OSError):
+                    pass
+            try:
+                return run_forever(config, stop)
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
         if args.command == "snapshot":
             live_db = resolve_data_root(config) / config["storage"].get("sqlite", "index.sqlite")
             if Path(args.output).expanduser().resolve() == live_db.resolve():
@@ -133,7 +191,10 @@ def _run_action(args) -> int:
                 print(json.dumps(rows, ensure_ascii=False, indent=2) if args.json else "\n".join(f"{x['title']} — {x['source']['url']}" for x in rows))
             elif args.command == "status":
                 rows = store.query(args.dataset, limit=1_000_000)
-                print(json.dumps({"dataset": args.dataset, "items": len(rows)}, ensure_ascii=False))
+                print(json.dumps({"dataset": args.dataset, "items": len(rows),
+                                  "sources": schedule_status(config, args.dataset)}, ensure_ascii=False))
+            elif args.command == "changes":
+                print(json.dumps(store.changes(args.after, args.limit), ensure_ascii=False, indent=2))
             elif args.command == "export":
                 rows = store.export(args.dataset, args.history)
                 export_root = resolve_data_root(config) / "exports" / args.dataset
