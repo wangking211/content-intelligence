@@ -2,7 +2,7 @@
 
 - Repository: `wangking211/content-intelligence`, branch `main`.
 - Baseline: `4ee17d32e390e2444c7877d2340e7552aafb0e1b`.
-- Final implementation commit: pending commit.
+- Final implementation commit: `1e3f53141647be919fd67f25cb434a5dc4627b18`.
 - Run date: 2026-12-05 (Asia/Shanghai); Windows; Python 3.12.
 - Task package: `CI-NEXT-008_Source_Catalog_Live_Pilot_Codex.zip`; extracted to `C:\Users\wang\AppData\Local\Temp\ci-next-008-ce98wcag`.
 - No changes were made to the parent ai-platform repository.
@@ -28,16 +28,16 @@
 - Focused run `python -m pytest -q tests/test_ci008_catalog.py tests/test_ci008_feed_continuation.py` — 11 passed, including continuation queue merge after retry failure.
 - Catalog fixtures cover six categories, disabled/unknown-rights defaults, safe package validation, import idempotency, operator-edit preservation, atomic conflicts, ETag conflict, immutable IDs, and no-Web-extra CLI listing.
 - RSS fixtures cover a page-sized candidate cap, within-page resume, following-page resume, unchanged ETag, snapshot change, and retrying a failed candidate while preserving the checkpoint.
-- `node --check src/content_intelligence/web_static/app.js`, `python -m compileall -q src tests examples scripts`, and `git diff --check` passed on the final working tree.
+- `node --check src/content_intelligence/web_static/app.js`, `python -m compileall -q src tests examples scripts`, and `git diff --check` passed on the final working tree. GitHub Actions [CI run #16](https://github.com/wangking211/content-intelligence/actions/runs/47500893597) passed on Ubuntu and Windows with Python 3.11 and 3.12; all four jobs completed tests plus wheel build and clean install smoke checks for base and Web extras.
 - `ci catalog list --json` returned six entries. `ci doctor --config config.example.yaml --json --probe` succeeded; it only probes configured local provider readiness and is not evidence of source collection.
 - A temporary local fixture workbench was opened in Chrome at `http://127.0.0.1:8768/#items`. A malicious title and summary were visible as literal text in the browser accessibility tree; no `img`/`svg` child appeared in the detail view. The browser tool stopped when DevTools was opened because it could no longer confirm the current URL, so the JavaScript execution-marker assertion was not completed. This is partial evidence, not a complete browser XSS PASS. Fixture files were kept outside the repository at `C:\Users\wang\AppData\Local\Temp\ci008-browser-xss-dmx9s7h1`.
-- Wheel build/install has not yet been verified locally: `build` and `hatchling` are not installed in the current environment. CI uses the declared project build backend and the existing clean base/Web wheel smoke script; final matrix outcome is pending.
+- The local environment did not have `build` or `hatchling`; GitHub Actions built the wheel and passed clean base/Web install smoke checks in all four OS/Python matrix jobs.
 
 ## Acceptance matrix
 
 | ID | Status | Evidence / limitation |
 |---|---|---|
-| A01 | PARTIAL | Local test/compile evidence is recorded above; final four-environment CI and clean base/Web wheel install are pending. |
+| A01 | PASS | Local test/compile evidence and all four CI OS/Python matrix jobs passed, including clean base/Web wheel install smoke checks. |
 | A02 | PASS | Six categories validate against packaged schema; unverified endpoints stay unimportable; imported sources default disabled and rights unknown. |
 | A03 | PASS | CLI and Web batch import share config validation/ETag/atomic save; tests cover stale ETag, idempotency, conflicts, manual edit preservation, and immutable IDs. |
 | A04 | BLOCKED | No two RSS sources and webpage were approved for live access; no real collection was attempted. |
