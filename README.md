@@ -19,6 +19,9 @@ ci collect --config config.yaml --dataset ai-news --once --json
 ci query --config config.yaml --dataset ai-news --type article --limit 20 --json
 ci export --config config.yaml --dataset ai-news --format jsonl
 ci snapshot --config config.yaml --output ./exports/snapshot.sqlite
+ci changes --config config.yaml --after 0 --limit 100 --page
+ci backup --config config.yaml --output ./backups/content-intelligence.zip
+ci restore --archive ./backups/content-intelligence.zip --target ./restored-data
 ```
 
 `ci init` loads its packaged template, creates the file exclusively, and never overwrites. The starter config contains no source URLs, so collection has nothing to fetch until you add sources. Data remains local; do not commit collected content or credentials.
@@ -37,4 +40,4 @@ Exports publish immutable format-specific generations and a manifest pointer. Pe
 
 ## Scope
 
-Continuous scheduling, provider permissions, backup/restore, and live-verification limits are in [`docs/providers-and-operations.md`](docs/providers-and-operations.md). `ci run` is a serial foreground loop; `ci run --once` processes only due sources. Existing interval configs remain valid; daily plans use IANA timezones. Job records and schedule state live under `storage.root/jobs`, with a single scheduler OS lock, rotating JSON logs, configurable job retention, and source checkpoints in the selected existing store. No separate runtime database or queue is introduced. SQLite/Hybrid expose consumer-owned outbox pagination through `ci changes`; File mode publishes immutable full generations. Live 24-hour and 7-day runs and current Linux CI remain outstanding.
+Continuous scheduling, provider permissions, backup/restore, and live-verification limits are in [`docs/providers-and-operations.md`](docs/providers-and-operations.md). `ci run` is a serial foreground loop; `ci run --once` processes only due sources. Existing interval configs remain valid; daily plans use IANA timezones. Job records and schedule state live under `storage.root/jobs`, with a single scheduler OS lock, rotating JSON logs and consumer-owned source checkpoints. Web requests progress through queued, claimed, running and terminal states in the same spool; request IDs link to separate job IDs. No second runtime or queue is introduced. SQLite/Hybrid expose versioned CDC pages through `ci changes --page`; File mode publishes immutable full generations. Backup and restore validate hashes and SQLite integrity and restore only into a new directory. Linux and Windows CI jobs are configured; approved live-source, 24-hour and 7-day release gates remain outstanding. See [`docs/reports/CI-NEXT-007_PRODUCTION_READINESS.md`](docs/reports/CI-NEXT-007_PRODUCTION_READINESS.md) for evidence and residual risks.

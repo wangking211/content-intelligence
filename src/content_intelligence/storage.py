@@ -8,6 +8,8 @@ import tempfile
 import threading
 import sys
 import uuid
+import hashlib
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
@@ -21,6 +23,17 @@ class StorageError(RuntimeError):
 
 
 MAX_FILE_ASSET_BYTES = 25_000_000
+_DATASET_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+_IDENTITY = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_dataset_id(dataset: str) -> None:
+    if not isinstance(dataset, str) or not _DATASET_ID.fullmatch(dataset):
+        raise ValueError("dataset must be a safe lowercase identifier")
+
+
+def _valid_identity(identity: str) -> bool:
+    return isinstance(identity, str) and bool(_IDENTITY.fullmatch(identity))
 
 
 class Storage(Protocol):
@@ -31,6 +44,8 @@ class Storage(Protocol):
     def checkpoint(self, source_id: str, value: str) -> None: ...
     def get_checkpoint(self, source_id: str) -> str | None: ...
     def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]: ...
+    def change_page(self, after_sequence: int = 0, limit: int = 100) -> dict[str, Any]: ...
+    def compact_changes(self, retain_after_sequence: int) -> int: ...
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]: ...
     def close(self) -> None: ...
 
@@ -134,6 +149,8 @@ class FileStorage:
             return "inserted" if revision == 1 else "updated"
 
     def get(self, identity: str, revision: int | None = None) -> dict[str, Any] | None:
+        if not _valid_identity(identity):
+            return None
         if self.indexed:
             catalog = self._catalog()
             for dataset, records in catalog["datasets"].items():
@@ -166,6 +183,7 @@ class FileStorage:
         return None
 
     def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False, offset: int = 0) -> list[dict[str, Any]]:
+        _validate_dataset_id(dataset)
         if limit <= 0:
             raise ValueError("limit must be positive")
         base = self.root / "datasets" / dataset / "items"
@@ -224,6 +242,7 @@ class FileStorage:
         return items[offset:offset + limit]
 
     def count(self, dataset: str, item_type: str | None = None, history: bool = False) -> int:
+        _validate_dataset_id(dataset)
         if self.indexed and item_type is None and not history:
             return len(self._catalog()["datasets"].get(dataset, {}))
         if not self.indexed and item_type is None and not history:
@@ -240,6 +259,12 @@ class FileStorage:
 
     def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]:
         raise StorageError("file storage uses immutable full generations; incremental sequence changes are SQLite-only")
+
+    def change_page(self, after_sequence: int = 0, limit: int = 100) -> dict[str, Any]:
+        raise StorageError("file storage uses immutable full generations; incremental sequence changes are SQLite-only")
+
+    def compact_changes(self, retain_after_sequence: int) -> int:
+        raise StorageError("file storage uses immutable full generations; no change outbox exists")
 
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]:
         return self.query(dataset, limit=1_000_000, history=history)
@@ -309,6 +334,11 @@ class FileStorage:
                 os.replace(path, quarantine / f"{dataset}-{identity}-{revision}-{os.urandom(4).hex()}.json")
 
     def _quarantine_unreferenced_assets(self, catalog: dict[str, Any]) -> None:
+        referenced = self._referenced_assets(catalog)
+        _quarantine_unreferenced_assets(self.root, referenced)
+
+    def _referenced_assets(self, catalog: dict[str, Any] | None = None) -> set[str]:
+        catalog = catalog or self._catalog()
         referenced = set()
         datasets_root = self.root / "datasets"
         for item_path in datasets_root.glob("*/items/*/*/item.json") if datasets_root.exists() else []:
@@ -319,7 +349,16 @@ class FileStorage:
                     referenced.update(asset["path"] for asset in json.loads(item_path.read_text(encoding="utf-8")).get("assets", []))
                 except (OSError, ValueError, KeyError, json.JSONDecodeError):
                     continue
-        _quarantine_unreferenced_assets(self.root, referenced)
+        return referenced
+
+    def cleanup_unreferenced_assets(self, dry_run: bool = True) -> list[str]:
+        lock = None
+        if not dry_run and self._lock is None:
+            lock = _SingleWriter(self.root / ".file-writer.lock")
+        try:
+            return _quarantine_unreferenced_assets(self.root, self._referenced_assets(), dry_run=dry_run)
+        finally:
+            if lock: lock.close()
 
     def _revoke_file_history(self, identity: str, catalog: dict[str, Any], incoming: dict[str, Any]) -> None:
         for dataset, records in catalog["datasets"].items():
@@ -411,6 +450,23 @@ class SQLiteStorage:
             if "last_seen" not in columns:
                 self.db.execute("ALTER TABLE items ADD COLUMN last_seen TEXT")
             self.db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES(2)")
+            outbox_columns = {row[1] for row in self.db.execute("PRAGMA table_info(change_outbox)")}
+            for name, definition in (("schema_version", "TEXT NOT NULL DEFAULT '1.0'"),
+                                     ("event_id", "TEXT"), ("event_type", "TEXT"),
+                                     ("occurred_at", "TEXT"), ("entity_type", "TEXT NOT NULL DEFAULT 'content'"),
+                                     ("entity_id", "TEXT"), ("dataset_id", "TEXT"),
+                                     ("payload_json", "TEXT")):
+                if name not in outbox_columns:
+                    self.db.execute(f"ALTER TABLE change_outbox ADD COLUMN {name} {definition}")
+            legacy = self.db.execute("SELECT sequence,identity,revision,operation FROM change_outbox WHERE event_id IS NULL").fetchall()
+            for event in legacy:
+                item_row = self.db.execute("SELECT payload FROM items WHERE identity=? AND revision=?",
+                                           (event[1], event[2])).fetchone()
+                payload = _safe_event_content(json.loads(item_row[0])) if item_row else {"id": event[1], "revision": event[2]}
+                self.db.execute("UPDATE change_outbox SET event_id=?,event_type=?,occurred_at=?,entity_id=?,payload_json=? WHERE sequence=?",
+                                (f"legacy-{event[0]}", "content.revised" if event[2] > 1 else "content.created",
+                                 _now(), event[1], json.dumps(payload, ensure_ascii=False), event[0]))
+            self.db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES(3)")
             self.db.commit()
         self._mutex = threading.Lock()
 
@@ -428,8 +484,11 @@ class SQLiteStorage:
             _check_dataset_visibility(dataset, identity, item, {member: {identity: True} for member in memberships})
             row = self.db.execute("SELECT revision,content_hash,payload FROM items WHERE identity=? ORDER BY revision DESC LIMIT 1", (identity,)).fetchone()
             if row and row["content_hash"] == digest:
-                self.db.execute("INSERT OR IGNORE INTO dataset_items(dataset,identity) VALUES(?,?)", (dataset, identity))
+                added = self.db.execute("INSERT OR IGNORE INTO dataset_items(dataset,identity) VALUES(?,?)", (dataset, identity)).rowcount
                 self.db.execute("UPDATE items SET last_seen=? WHERE identity=? AND revision=?", (seen_at, identity, row["revision"]))
+                if added:
+                    self._append_event("dataset.membership_added", identity, row["revision"],
+                                       {"dataset_id": dataset, "content_id": identity})
                 return "unchanged"
             if row:
                 incoming = {**item, "assets": list(item.get("assets", []))}
@@ -459,8 +518,119 @@ class SQLiteStorage:
                 self.db.execute("INSERT INTO content_assets(identity,revision,path,mime,sha256,size_bytes,rights_status,content) VALUES(?,?,?,?,?,?,?,?)",
                                 (identity, revision, asset["path"], asset["mime"], asset["sha256"], asset["size_bytes"], asset["rights_status"], body))
             self.db.execute("INSERT OR IGNORE INTO dataset_items(dataset,identity) VALUES(?,?)", (dataset, identity))
-            self.db.execute("INSERT INTO change_outbox(identity,revision) VALUES(?,?)", (identity, revision))
+            event_type = "content.created" if revision == 1 else "content.revised"
+            safe_payload = _safe_event_content(stored)
+            self._append_event(event_type, identity, revision, safe_payload)
+            if dataset not in memberships:
+                self._append_event("dataset.membership_added", identity, revision,
+                                   {"dataset_id": dataset, "content_id": identity}, dataset_id=dataset)
+            previous_payload = json.loads(row["payload"]) if row else {}
+            if row:
+                revoked = _revoked_asset_paths(previous_payload, stored)
+                if revoked:
+                    self._append_event("asset.rights_downgraded", identity, revision,
+                                       {"dataset_ids": sorted(memberships | {dataset}), "asset_hashes": revoked})
             return "inserted" if revision == 1 else "updated"
+
+    def _append_event(self, event_type: str, identity: str, revision: int,
+                      payload: dict[str, Any], dataset_id: str | None = None) -> None:
+        entity_type = ("dataset" if event_type.startswith("dataset.") else
+                       "asset" if event_type.startswith("asset.") else
+                       "store" if event_type == "resync.required" else "content")
+        entity_id = payload.get("dataset_id", identity) if entity_type == "dataset" else identity
+        self.db.execute("""INSERT INTO change_outbox(identity,revision,operation,schema_version,event_id,event_type,
+            occurred_at,entity_type,entity_id,dataset_id,payload_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (identity, revision, event_type, "1.0", str(uuid.uuid4()), event_type, _now(),
+             entity_type, entity_id, dataset_id, json.dumps(payload, ensure_ascii=False, sort_keys=True)))
+
+    def remove_membership(self, dataset: str, identity: str) -> bool:
+        if self.read_only: raise StorageError("storage opened read-only")
+        with self._mutex, self.db:
+            row = self.db.execute("SELECT revision FROM items WHERE identity=? ORDER BY revision DESC LIMIT 1", (identity,)).fetchone()
+            removed = self.db.execute("DELETE FROM dataset_items WHERE dataset=? AND identity=?", (dataset, identity)).rowcount
+            if removed and row:
+                self._append_event("dataset.membership_removed", identity, row[0],
+                                   {"dataset_id": dataset, "content_id": identity}, dataset_id=dataset)
+            return bool(removed)
+
+    def withdraw(self, identity: str, reason_code: str = "WITHDRAWN") -> bool:
+        if self.read_only: raise StorageError("storage opened read-only")
+        with self._mutex, self.db:
+            row = self.db.execute("SELECT revision FROM items WHERE identity=? ORDER BY revision DESC LIMIT 1", (identity,)).fetchone()
+            if not row: return False
+            datasets = [r[0] for r in self.db.execute("SELECT dataset FROM dataset_items WHERE identity=? ORDER BY dataset", (identity,))]
+            self.db.execute("DELETE FROM dataset_items WHERE identity=?", (identity,))
+            self._append_event("content.withdrawn", identity, row[0],
+                               {"id": identity, "reason_code": str(reason_code)[:64], "dataset_ids": datasets})
+            return True
+
+    def quarantine_asset(self, identity: str, revision: int, path: str,
+                         reason_code: str = "QUARANTINED") -> bool:
+        if self.read_only: raise StorageError("storage opened read-only")
+        with self._mutex, self.db:
+            row = self.db.execute("SELECT payload FROM items WHERE identity=? AND revision=?",
+                                  (identity, revision)).fetchone()
+            if not row: return False
+            item = json.loads(row[0])
+            asset = next((a for a in item.get("assets", []) if a.get("path") == path), None)
+            if not asset: return False
+            asset["rights_status"] = "restricted"
+            self.db.execute("UPDATE items SET payload=? WHERE identity=? AND revision=?",
+                            (json.dumps(item, ensure_ascii=False), identity, revision))
+            self.db.execute("DELETE FROM content_assets WHERE identity=? AND revision=? AND path=?",
+                            (identity, revision, path))
+            self._append_event("asset.quarantined", identity, revision,
+                               {"content_id": identity, "asset_sha256": asset.get("sha256"),
+                                "reason_code": str(reason_code)[:64]})
+            return True
+
+    def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        return self.change_page(after_sequence, limit)["events"]
+
+    def change_page(self, after_sequence: int = 0, limit: int = 100) -> dict[str, Any]:
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        high_water = int(self.db.execute("SELECT COALESCE(MAX(sequence),0) FROM change_outbox").fetchone()[0])
+        minimum = int(self.db.execute("SELECT COALESCE(MIN(sequence),1) FROM change_outbox").fetchone()[0])
+        if after_sequence < minimum - 1:
+            event = {"schema_version": "1.0", "sequence": high_water, "event_id": f"resync-{high_water}",
+                     "event_type": "resync.required", "occurred_at": _now(), "entity_type": "store",
+                     "entity_id": "content", "revision": None, "dataset_id": None,
+                     "payload": {"reason": "cursor_expired", "minimum_sequence": minimum,
+                                 "high_water_mark": high_water}}
+            return {"events": [event], "high_water_mark": high_water, "next_cursor": high_water,
+                    "has_more": False, "resync_required": True}
+        rows = self.db.execute("""SELECT sequence,schema_version,event_id,event_type,occurred_at,entity_type,
+            entity_id,revision,dataset_id,payload_json FROM change_outbox WHERE sequence>? AND sequence<=?
+            ORDER BY sequence LIMIT ?""", (after_sequence, high_water, limit + 1)).fetchall()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        events = []
+        for r in rows:
+            payload = json.loads(r[9] or "{}")
+            datasets = [row[0] for row in self.db.execute(
+                "SELECT dataset FROM dataset_items WHERE identity=? ORDER BY dataset", (r[6],)).fetchall()]
+            events.append({"schema_version": r[1], "sequence": r[0], "event_id": r[2],
+                           "event_type": r[3], "occurred_at": r[4], "entity_type": r[5],
+                           "entity_id": r[6], "revision": r[7], "dataset_id": r[8],
+                           "payload": payload, "id": r[6], "operation": r[3],
+                           "content": payload, "current_datasets": datasets})
+        return {"events": events, "high_water_mark": high_water,
+                "next_cursor": events[-1]["sequence"] if events else after_sequence,
+                "has_more": has_more, "resync_required": False}
+
+    def compact_changes(self, retain_after_sequence: int) -> int:
+        if self.read_only: raise StorageError("storage opened read-only")
+        if isinstance(retain_after_sequence, bool) or not isinstance(retain_after_sequence, int) or retain_after_sequence < 1:
+            raise ValueError("retain_after_sequence must be a positive integer")
+        with self._mutex, self.db:
+            removed = self.db.execute("DELETE FROM change_outbox WHERE sequence<?", (retain_after_sequence,)).rowcount
+            if removed:
+                self._append_event("resync.required", "content", 0,
+                                   {"minimum_sequence": retain_after_sequence, "reason": "retention_compaction"})
+            return removed
 
     def get(self, identity: str, revision: int | None = None) -> dict[str, Any] | None:
         if revision is None:
@@ -470,6 +640,7 @@ class SQLiteStorage:
         return {**json.loads(row[0]), "last_seen": row[1]} if row else None
 
     def query(self, dataset: str, item_type: str | None = None, limit: int = 100, history: bool = False, offset: int = 0) -> list[dict[str, Any]]:
+        _validate_dataset_id(dataset)
         if limit <= 0:
             raise ValueError("limit must be positive")
         filter_type = " AND json_extract(i.payload,'$.type')=?" if item_type else ""
@@ -480,6 +651,7 @@ class SQLiteStorage:
         return [{**json.loads(row[0]), "last_seen": row[1]} for row in rows]
 
     def count(self, dataset: str, item_type: str | None = None, history: bool = False) -> int:
+        _validate_dataset_id(dataset)
         filter_type = " AND json_extract(i.payload,'$.type')=?" if item_type else ""
         params = (dataset, item_type) if item_type else (dataset,)
         latest_filter = "" if history else "AND i.revision=(SELECT MAX(j.revision) FROM items j WHERE j.identity=i.identity)"
@@ -492,19 +664,6 @@ class SQLiteStorage:
     def get_checkpoint(self, source_id: str) -> str | None:
         row = self.db.execute("SELECT cursor FROM checkpoints WHERE source_id=?", (source_id,)).fetchone()
         return row[0] if row else None
-
-    def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]:
-        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
-            raise ValueError("after_sequence must be a non-negative integer")
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-            raise ValueError("limit must be a positive integer")
-        rows = self.db.execute("""SELECT c.sequence,c.identity,c.revision,c.operation,i.payload,
-            (SELECT group_concat(dataset, ',') FROM (SELECT dataset FROM dataset_items d WHERE d.identity=c.identity ORDER BY dataset))
-            FROM change_outbox c JOIN items i ON i.identity=c.identity AND i.revision=c.revision
-            WHERE c.sequence>? ORDER BY c.sequence LIMIT ?""", (after_sequence, limit)).fetchall()
-        return [{"sequence": row[0], "id": row[1], "revision": row[2], "operation": row[3],
-                 "content": json.loads(row[4]), "current_datasets": row[5].split(",") if row[5] else []}
-                for row in rows]
 
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]:
         return self.query(dataset, limit=1_000_000, history=history)
@@ -592,6 +751,25 @@ class HybridStorage:
 
     def changes(self, after_sequence: int = 0, limit: int = 100) -> list[dict[str, Any]]:
         return self.index.changes(after_sequence, limit)
+
+    def change_page(self, after_sequence: int = 0, limit: int = 100) -> dict[str, Any]:
+        return self.index.change_page(after_sequence, limit)
+
+    def compact_changes(self, retain_after_sequence: int) -> int:
+        return self.index.compact_changes(retain_after_sequence)
+
+    def remove_membership(self, dataset: str, identity: str) -> bool:
+        return self.index.remove_membership(dataset, identity)
+
+    def withdraw(self, identity: str, reason_code: str = "WITHDRAWN") -> bool:
+        return self.index.withdraw(identity, reason_code)
+
+    def quarantine_asset(self, identity: str, revision: int, path: str,
+                         reason_code: str = "QUARANTINED") -> bool:
+        return self.index.quarantine_asset(identity, revision, path, reason_code)
+
+    def cleanup_unreferenced_assets(self, dry_run: bool = True) -> list[str]:
+        return self.files.cleanup_unreferenced_assets(dry_run=dry_run)
 
     def export(self, dataset: str, history: bool = False) -> list[dict[str, Any]]:
         return self.index.export(dataset, history)
@@ -774,11 +952,12 @@ def _atomic_copy_payload(root: Path, relative_path: str, payload: Any,
         raise
 
 
-def _quarantine_unreferenced_assets(root: Path, referenced: set[str]) -> None:
+def _quarantine_unreferenced_assets(root: Path, referenced: set[str], dry_run: bool = False) -> list[str]:
     asset_root = root / "assets"
     if not asset_root.exists():
-        return
+        return []
     quarantine = root / "quarantine" / "assets"
+    candidates = []
     for path in list(asset_root.rglob("*")):
         if not path.is_file():
             continue
@@ -791,6 +970,11 @@ def _quarantine_unreferenced_assets(root: Path, referenced: set[str]) -> None:
             continue
         if relative in referenced and not path.name.startswith(".staging-asset-"):
             continue
+        candidates.append((path, relative))
+    if dry_run:
+        return [relative for _, relative in candidates]
+    moved = []
+    for path, relative in candidates:
         quarantine.mkdir(parents=True, exist_ok=True)
         import hashlib
         token = hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16]
@@ -798,6 +982,8 @@ def _quarantine_unreferenced_assets(root: Path, referenced: set[str]) -> None:
         if destination.exists():
             destination = quarantine / f"{token}-{os.urandom(4).hex()}-{path.name}"
         os.replace(path, destination)
+        moved.append(relative)
+    return moved
 
 
 def _check_dataset_visibility(dataset: str, identity: str, item: dict[str, Any], memberships: dict[str, Any]) -> None:
@@ -811,6 +997,32 @@ def _check_dataset_visibility(dataset: str, identity: str, item: dict[str, Any],
 def _assets_requiring_revocation(previous: dict[str, Any], incoming: dict[str, Any]) -> bool:
     _, revoked = _strip_revoked_assets(previous, incoming)
     return bool(revoked)
+
+
+def _safe_event_content(item: dict[str, Any]) -> dict[str, Any]:
+    """Return an allow-listed metadata projection; never publish bodies or local paths."""
+    source = item.get("source", {}) if isinstance(item.get("source"), dict) else {}
+    rights = item.get("rights", {}) if isinstance(item.get("rights"), dict) else {}
+    metadata = item.get("metadata", {}) if isinstance(item.get("metadata"), dict) else {}
+    return {
+        "id": item.get("id"), "revision": item.get("revision"), "type": item.get("type"),
+        "title": item.get("title"), "source": {key: source.get(key) for key in
+            ("provider", "source_id", "platform", "external_id", "url", "published_at", "author")
+            if source.get(key) is not None},
+        "fetched_at": item.get("fetched_at"), "status": item.get("status"),
+        "rights": {"status": rights.get("status", "unknown")},
+        "assets": [{key: asset.get(key) for key in ("type", "mime", "sha256", "size_bytes", "rights_status")
+                    if asset.get(key) is not None} for asset in item.get("assets", []) if isinstance(asset, dict)],
+        "metadata": {key: metadata[key] for key in
+                     ("language", "duration_seconds", "subtitle_status", "channel", "category")
+                     if key in metadata},
+    }
+
+
+def _revoked_asset_paths(previous: dict[str, Any], incoming: dict[str, Any]) -> list[str]:
+    _, paths = _strip_revoked_assets(previous, incoming)
+    return [asset.get("sha256", "") for asset in previous.get("assets", [])
+            if isinstance(asset, dict) and asset.get("path") in paths and asset.get("sha256")]
 
 
 def _strip_revoked_assets(previous: dict[str, Any], incoming: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:

@@ -36,3 +36,13 @@ ci export --dataset ai-news --format markdown
 ci snapshot --output ./exports/snapshot.sqlite
 ```
 命令支持非交互模式、明确退出码和 --json（适合外部 Agent）；部分来源失败必须有明确结果，不静默成功。
+
+## CI-NEXT-007: request lifecycle and data governance
+
+Web requests remain JSON spool files consumed only by the foreground Runner. Each file uses schema version 1.0 and the states queued, claimed, running, succeeded, partial, failed, cancelled or interrupted. Claim and queued cancellation take the same OS file lock; only one can win. request_id is the idempotency key and is never reused as the job ID. Claimed records link to a generated job_id, runner_id, timestamps and bounded error codes. On restart, claimed/running records and linked jobs become interrupted, and are not automatically replayed. A source or dataset removed before claim fails with UNKNOWN_SOURCE / UNKNOWN_DATASET; a disabled one fails with SOURCE_DISABLED / DATASET_DISABLED. Running work finishes on its validated config snapshot.
+
+SQLite and Hybrid use the existing change_outbox as an append-only CDC stream. Each event has schema_version, stable monotonic sequence, event_id, event_type, occurred_at, entity_type, entity_id, nullable revision and dataset_id, plus an allow-listed payload. Supported events are content.created/revised/withdrawn, dataset.membership_added/removed, asset.rights_downgraded/quarantined, and resync.required. The command ci changes --page --after N returns a high-water mark, next cursor and has_more; consumers own and persist their cursors and deduplicate by event_id. If retention has removed a cursor's range, the response requires a full resync. Payloads omit body text, permission basis, credentials and local asset paths. File mode does not promise incremental events: each export manifest identifies an immutable full generation.
+
+The command ci backup --output FILE.zip takes the Runner scheduler lock and configured storage writer locks, includes the data root's index, asset files, checkpoints, jobs/requests, export artifacts and manifests, and validates SQLite integrity. Stop a standalone ci collect before backup. The archive manifest stores relative paths, sizes, hashes and component names. The command ci restore --archive FILE.zip --target NEW_DIRECTORY validates every path/hash and SQLite integrity before moving a staging tree into a target that must not already exist. Restore never overwrites active data.
+
+Run python examples/consume_changes.py --config config.yaml --cursor-file consumer-cursor.json for a standard-library consumer example. It writes a consumer-owned cursor atomically and is safe to rerun a page.

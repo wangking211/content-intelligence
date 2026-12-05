@@ -51,17 +51,20 @@ def _snapshot_bytes(rows: list[dict[str, Any]], store) -> bytes:
         for row in rows:
             for asset in row.get("assets", []):
                 content = None
-                if raw_db is not None:
+                # Restricted and unknown assets stay visible as metadata, but their
+                # bytes must never cross the export boundary after a rights change.
+                if asset.get("rights_status") == "permitted" and raw_db is not None:
                     found = raw_db.execute("SELECT content FROM content_assets WHERE identity=? AND revision=? AND path=?",
                                            (row["id"], row["revision"], asset["path"])).fetchone()
                     content = found[0] if found else None
-                if content is None and root is not None:
+                if asset.get("rights_status") == "permitted" and content is None and root is not None:
                     path = (root / asset["path"]).resolve()
                     if path.is_relative_to(root.resolve()) and path.is_file():
                         content = path.read_bytes()
-                if content is None:
+                if content is None and asset.get("rights_status") == "permitted":
                     raise ValueError(f"export asset is missing: {asset['path']}")
-                if len(content) != asset["size_bytes"] or hashlib.sha256(content).hexdigest() != asset["sha256"]:
+                if content is not None and (len(content) != asset["size_bytes"] or
+                                            hashlib.sha256(content).hexdigest() != asset["sha256"]):
                     raise ValueError(f"export asset integrity mismatch: {asset['path']}")
                 assets.append((row["id"], row["revision"], asset["path"], asset["mime"], asset["sha256"],
                                asset["size_bytes"], asset["rights_status"], content))
@@ -127,7 +130,7 @@ def publish_dataset_exports(config: dict[str, Any], dataset_id: str,
             manifest = {"schema_version": "1.0", "generation": generation,
                         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                         "source_checkpoints": cursor,
-                        "change_capture": "full_generation" if config["storage"]["mode"] == "file" else "incomplete_outbox_cdc",
+                        "change_capture": "full_generation" if config["storage"]["mode"] == "file" else "versioned_outbox_cdc",
                         "count": len(rows), "sha256": hashlib.sha256(body).hexdigest(),
                         "format": fmt, "artifact": generation_path.name}
             manifest_path = target_dir / f"manifest.{fmt}.json"

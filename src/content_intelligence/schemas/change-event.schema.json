@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://content-intelligence.local/schema/change-event.schema.json",
+  "title": "Content Intelligence Change Event",
+  "type": "object",
+  "required": ["schema_version", "sequence", "event_id", "event_type", "occurred_at", "entity_type", "entity_id", "revision", "dataset_id", "payload"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "sequence": {"type": "integer", "minimum": 1},
+    "event_id": {"type": "string", "minLength": 1},
+    "event_type": {"enum": ["content.created", "content.revised", "content.withdrawn", "dataset.membership_added", "dataset.membership_removed", "asset.rights_downgraded", "asset.quarantined", "resync.required"]},
+    "occurred_at": {"type": "string", "format": "date-time"},
+    "entity_type": {"enum": ["content", "dataset", "asset", "store"]},
+    "entity_id": {"type": "string", "minLength": 1},
+    "revision": {"type": ["integer", "null"], "minimum": 0},
+    "dataset_id": {"type": ["string", "null"]},
+    "payload": {"type": "object"}
+  },
+  "additionalProperties": true
+}

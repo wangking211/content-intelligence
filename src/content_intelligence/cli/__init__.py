@@ -47,11 +47,16 @@ def _parser() -> argparse.ArgumentParser:
     jobs = sub.add_parser("jobs", help="list persisted collection jobs")
     jobs.add_argument("--config", default="config.yaml")
     jobs.add_argument("--dataset")
+    jobs.add_argument("--limit", type=int, default=100)
+    jobs.add_argument("--offset", type=int, default=0)
+    jobs.add_argument("--page", action="store_true", help="include total count and pagination metadata")
     jobs.add_argument("--json", action="store_true")
     changes = sub.add_parser("changes", help="read a SQLite change_outbox page")
     changes.add_argument("--config", default="config.yaml")
     changes.add_argument("--after", type=int, default=0, help="consumer-owned last sequence")
     changes.add_argument("--limit", type=int, default=100)
+    changes.add_argument("--page", action="store_true", help="include high-water mark and resumable cursor metadata")
+    changes.add_argument("--compact-before", type=int, help="operator-controlled retention cutoff; removes earlier events")
     changes.add_argument("--json", action="store_true")
     for name in ("query", "status", "export"):
         command = sub.add_parser(name)
@@ -73,6 +78,15 @@ def _parser() -> argparse.ArgumentParser:
     snapshot.add_argument("--config", default="config.yaml")
     snapshot.add_argument("--output", required=True)
     snapshot.add_argument("--history", action="store_true")
+    backup = sub.add_parser("backup", help="create a consistent data-root backup archive")
+    backup.add_argument("--config", default="config.yaml")
+    backup.add_argument("--output", required=True)
+    restore = sub.add_parser("restore", help="validate and restore a backup to a new directory")
+    restore.add_argument("--archive", required=True)
+    restore.add_argument("--target", required=True)
+    cleanup = sub.add_parser("cleanup-assets", help="list or quarantine unreferenced local asset files")
+    cleanup.add_argument("--config", default="config.yaml")
+    cleanup.add_argument("--apply", action="store_true", help="move listed files into quarantine; default is dry-run")
     return parser
 
 
@@ -157,14 +171,33 @@ def _doctor(config_path: str, as_json: bool, probe: bool = False) -> int:
 
 def _run_action(args) -> int:
     try:
+        if args.command == "restore":
+            from content_intelligence.backup import restore_backup
+            print(json.dumps(restore_backup(args.archive, args.target), ensure_ascii=False))
+            return 0
         config = load_config(args.config)
+        if args.command == "cleanup-assets":
+            if config["storage"]["mode"] not in {"file", "hybrid"}:
+                raise ConfigError("asset cleanup is available for File and Hybrid storage only")
+            store = _storage(config, read_only=True)
+            try:
+                paths = store.cleanup_unreferenced_assets(dry_run=not args.apply)
+            finally:
+                store.close()
+            print(json.dumps({"dry_run": not args.apply, "count": len(paths), "paths": paths}, ensure_ascii=False))
+            return 0
+        if args.command == "backup":
+            from content_intelligence.backup import create_backup
+            print(json.dumps(create_backup(config, args.output), ensure_ascii=False))
+            return 0
         if args.command == "collect":
             result, code = collect_dataset(config, args.dataset)
             print(json.dumps(result, ensure_ascii=False))
             return code
         if args.command == "jobs":
             from content_intelligence.services import jobs_page
-            print(json.dumps(jobs_page(config, dataset=args.dataset, limit=1_000_000)["items"], ensure_ascii=False, indent=2))
+            page = jobs_page(config, dataset=args.dataset, limit=args.limit, offset=args.offset)
+            print(json.dumps(page if args.page else page["items"], ensure_ascii=False, indent=2))
             return 0
         if args.command == "run":
             if args.once:
@@ -203,7 +236,8 @@ def _run_action(args) -> int:
             live_db = resolve_data_root(config) / config["storage"].get("sqlite", "index.sqlite")
             if Path(args.output).expanduser().resolve() == live_db.resolve():
                 raise ConfigError("snapshot output cannot overwrite the live database")
-        store = _storage(config, read_only=True)
+        writable = args.command == "changes" and args.compact_before is not None
+        store = _storage(config, read_only=not writable)
         try:
             if args.command == "query":
                 from content_intelligence.services import query_items
@@ -214,7 +248,12 @@ def _run_action(args) -> int:
                 health = health_summary(config, args.dataset)
                 print(json.dumps({key: health[key] for key in ("dataset", "items", "sources")}, ensure_ascii=False))
             elif args.command == "changes":
-                print(json.dumps(store.changes(args.after, args.limit), ensure_ascii=False, indent=2))
+                if args.compact_before is not None:
+                    removed = store.compact_changes(args.compact_before)
+                    print(json.dumps({"removed": removed, "resync_required_before": args.compact_before}, ensure_ascii=False))
+                else:
+                    page = store.change_page(args.after, args.limit)
+                    print(json.dumps(page if args.page else page["events"], ensure_ascii=False, indent=2))
             elif args.command == "export":
                 from content_intelligence.services import publish_exports
                 publish_exports(config, args.dataset, [args.format])

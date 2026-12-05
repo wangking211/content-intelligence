@@ -29,9 +29,10 @@ def test_change_outbox_has_stable_sequence_pages_and_replays(tmp_path):
     first = store.changes(0, 1)
     assert first == store.changes(0, 1)
     second = store.changes(first[-1]["sequence"], 10)
-    assert [change["sequence"] for change in first + second] == [1, 2]
-    assert second[0]["content"]["title"] == "Updated"
-    assert second[0]["current_datasets"] == ["news"]
+    assert [change["sequence"] for change in first + second] == [1, 2, 3]
+    revised = next(change for change in first + second if change["event_type"] == "content.revised")
+    assert revised["content"]["title"] == "Updated"
+    assert revised["current_datasets"] == ["news"]
     store.close()
 
 

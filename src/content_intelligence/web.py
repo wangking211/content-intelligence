@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from content_intelligence.config import ConfigError, load_config, resolve_data_root
 from content_intelligence.services import (RetryCooldown, config_etag, enqueue_collection, enqueue_export,
-    list_exports, overview, providers, query_items, retry_job, save_config)
+    jobs_page as query_jobs_page, list_exports, overview, providers, query_items, retry_job, save_config)
 from content_intelligence.storage import open_storage
 
 MAX_BODY = 256_000
@@ -53,15 +53,28 @@ def create_app(config_path: str | Path) -> FastAPI:
     async def boundary(request: Request, call_next):
         request.state.request_id = uuid.uuid4().hex
         host = request.headers.get("host", "")
-        hostname = host.rsplit(":", 1)[0].strip("[]").lower()
+        try:
+            host_parts = urlsplit(f"http://{host}")
+            hostname = (host_parts.hostname or "").lower()
+            _ = host_parts.port
+        except ValueError:
+            hostname = ""
         if hostname not in {"localhost", "127.0.0.1", "::1"}:
             return JSONResponse({"error": {"code": "INVALID_HOST", "message": "Host is not allowed"}, "request_id": request.state.request_id}, status_code=400)
         if int(request.headers.get("content-length", "0") or 0) > MAX_BODY:
             return JSONResponse({"error": {"code": "BODY_TOO_LARGE", "message": "Request body exceeds limit"}, "request_id": request.state.request_id}, status_code=413)
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > MAX_BODY:
+                return JSONResponse({"error": {"code": "BODY_TOO_LARGE", "message": "Request body exceeds limit"}, "request_id": request.state.request_id}, status_code=413)
+        request.state.body = bytes(body)
         if request.method in {"POST", "PATCH", "DELETE"}:
             origin = request.headers.get("origin")
-            if origin and urlsplit(origin).netloc.lower() != host.lower():
-                return JSONResponse({"error": {"code": "INVALID_ORIGIN", "message": "Origin is not allowed"}, "request_id": request.state.request_id}, status_code=403)
+            if origin:
+                origin_parts = urlsplit(origin)
+                if origin_parts.scheme not in {"http", "https"} or origin_parts.netloc.lower() != host.lower():
+                    return JSONResponse({"error": {"code": "INVALID_ORIGIN", "message": "Origin is not allowed"}, "request_id": request.state.request_id}, status_code=403)
             cookie = request.cookies.get("ci_csrf")
             supplied = request.headers.get("x-csrf-token", "")
             if not cookie or not supplied or not hmac.compare_digest(cookie, supplied):
@@ -84,7 +97,7 @@ def create_app(config_path: str | Path) -> FastAPI:
         return load_config(config_file)
 
     async def json_body(request: Request):
-        body = await request.body()
+        body = request.state.body
         if len(body) > MAX_BODY: raise HTTPException(413, "BODY_TOO_LARGE")
         try: value = json.loads(body or b"{}")
         except (ValueError, UnicodeDecodeError): raise HTTPException(400, "INVALID_JSON")
@@ -106,7 +119,7 @@ def create_app(config_path: str | Path) -> FastAPI:
 
     @app.patch("/api/v1/datasets/{dataset_id}")
     async def edit_dataset(dataset_id: str, request: Request, if_match: str | None = Header(default=None)):
-        body = await request.json(); c = cfg(); _match_etag(config_file, if_match)
+        body = await json_body(request); c = cfg(); _match_etag(config_file, if_match)
         target = next((d for d in c["datasets"] if d["id"] == dataset_id), None)
         if target is None: raise HTTPException(404, "dataset not found")
         if "enabled" in body: target["enabled"] = body["enabled"]
@@ -208,8 +221,7 @@ def create_app(config_path: str | Path) -> FastAPI:
     @app.get("/api/v1/jobs")
     def jobs(limit: int = 50, offset: int = 0):
         if not 1 <= limit <= 200 or offset < 0: raise HTTPException(422, "invalid pagination")
-        from content_intelligence.runner import list_jobs
-        result = list_jobs(cfg()); return {"items": result[offset:offset+limit], "total": len(result)}
+        return query_jobs_page(cfg(), limit=limit, offset=offset)
 
     @app.post("/api/v1/jobs")
     async def trigger(request: Request):
@@ -235,7 +247,14 @@ def create_app(config_path: str | Path) -> FastAPI:
         except ValueError as exc: raise HTTPException(409, str(exc)) from exc
 
     @app.get("/api/v1/exports")
-    def exports(): return list_exports(cfg())
+    def exports(limit: int = 50, offset: int = 0, page: bool = False):
+        if not 1 <= limit <= 200 or offset < 0: raise HTTPException(422, "invalid pagination")
+        c = cfg()
+        items = list_exports(c, limit=limit, offset=offset)
+        if not page: return items
+        manifest_dir = resolve_data_root(c) / "exports"
+        total = sum(1 for _ in manifest_dir.glob("*/manifest.*.json")) if manifest_dir.exists() else 0
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
 
     @app.post("/api/v1/exports")
     async def export(request: Request):
