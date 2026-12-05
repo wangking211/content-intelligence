@@ -18,7 +18,7 @@ from content_intelligence.collection import collect_dataset
 from content_intelligence.exports import publish_dataset_exports
 from content_intelligence.runner import _run_queued_requests, run_once
 from content_intelligence.services import enqueue_collection
-from content_intelligence.storage import FileStorage, StorageError
+from content_intelligence.storage import FileStorage, StorageError, _SingleWriter
 from content_intelligence.config import load_config
 
 
@@ -227,6 +227,20 @@ def test_kill_runner_during_feed_read_preserves_checkpoint_and_retry_is_idempote
         checkpoint_after_kill = json.loads(read_store.get_checkpoint("news--feed"))
         read_store.close()
         assert checkpoint_after_kill == {"etag": '"before"'}
+
+        # The OS may finish releasing Windows byte-range locks shortly after
+        # the process is signaled. Prove release within a bound before restart.
+        lock_path = root / "jobs" / ".scheduler.lock"
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                lock_probe = _SingleWriter(lock_path)
+                lock_probe.close()
+                break
+            except StorageError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
 
         runner_two = launch()
         deadline = time.monotonic() + 25
