@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -14,12 +15,13 @@ from urllib.parse import urlsplit
 
 from content_intelligence.content_item import canonicalize_url
 from content_intelligence.config import resolve_data_root
-from content_intelligence.storage import open_storage
+from content_intelligence.storage import _SingleWriter, StorageError, open_storage
 
 _RULE_KEYS = {"id", "version", "dataset_ids", "include_terms", "exclude_terms", "source_types",
               "language", "time_window_days", "enabled"}
 _LANGUAGES = {"en", "zh"}
 _ACTIONS = {"confirm", "reject", "lock", "split", "merge"}
+MAX_RESEARCH_ARTIFACT_BYTES = 128_000_000
 
 
 class ResearchError(ValueError):
@@ -33,7 +35,7 @@ def validate_rule(rule: Any) -> dict[str, Any]:
     if not isinstance(topic_id, str) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9_-]{0,62})", topic_id):
         raise ResearchError("topic rule id must be a safe lowercase slug")
     version = rule.get("version", "1")
-    if not isinstance(version, (str, int)) or str(version) == "":
+    if isinstance(version, bool) or not isinstance(version, (str, int)) or str(version) == "":
         raise ResearchError("topic rule version must be a non-empty string or integer")
     datasets = rule.get("dataset_ids", [])
     if not isinstance(datasets, list) or not datasets or any(not isinstance(x, str) for x in datasets) or len(set(datasets)) != len(datasets):
@@ -62,7 +64,10 @@ def validate_rule(rule: Any) -> dict[str, Any]:
 
 def load_rule(path: str | Path) -> dict[str, Any]:
     try:
-        value = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+        rule_path = Path(path).expanduser()
+        if rule_path.stat().st_size > 1_000_000:
+            raise ResearchError("topic rule file exceeds 1 MB")
+        value = json.loads(rule_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeError) as exc:
         raise ResearchError(f"cannot read topic rules: {exc}") from exc
     return validate_rule(value)
@@ -87,6 +92,71 @@ def _json_bytes(value: Any) -> bytes:
 
 def _hash(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _store_identity(root: Path) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / ".research-store-id"
+    try:
+        lock = _SingleWriter(root / ".research-store-id.lock")
+    except StorageError as exc:
+        raise ResearchError("cannot establish stable store identity while another writer is active") from exc
+    try:
+        if path.is_file():
+            value = path.read_text(encoding="ascii").strip()
+            if re.fullmatch(r"[0-9a-f]{32}", value):
+                return value
+            raise ResearchError("store identity is corrupt")
+        value = uuid.uuid4().hex
+        _atomic_bytes(path, (value + "\n").encode("ascii"))
+        return value
+    finally:
+        lock.close()
+
+
+def _verified_artifacts(topic_dir: Path, manifest: Any) -> dict[str, bytes]:
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != "1.0":
+        raise ResearchError("research manifest schema is invalid")
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, dict) or len(artifacts) > 16:
+        raise ResearchError("research manifest artifacts are invalid")
+    verified = {}
+    total_size = 0
+    for name, details in artifacts.items():
+        if not isinstance(name, str) or not isinstance(details, dict):
+            raise ResearchError("research artifact record is invalid")
+        relative = Path(details.get("relative_path", ""))
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ResearchError("research artifact path is invalid")
+        artifact = (topic_dir / relative).resolve()
+        if not artifact.is_relative_to(topic_dir.resolve()) or not artifact.is_file():
+            raise ResearchError("research artifact path is invalid")
+        size = details.get("size_bytes")
+        if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= MAX_RESEARCH_ARTIFACT_BYTES:
+            raise ResearchError("research artifact size is invalid or exceeds the limit")
+        total_size += size
+        if total_size > 256_000_000:
+            raise ResearchError("research artifacts exceed the 256 MB total limit")
+        if artifact.stat().st_size != size:
+            raise ResearchError("research artifact size mismatch")
+        body = artifact.read_bytes()
+        if _hash(body) != details.get("sha256"):
+            raise ResearchError("research artifact integrity check failed")
+        verified[name] = body
+    return verified
+
+
+def _bundle_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    return {"schema_version": "1.0", "store_id": manifest["store_id"],
+            "generation": manifest["generation"], "created_at": manifest["created_at"],
+            "topic_id": manifest["topic_id"], "dataset_ids": manifest["dataset_ids"],
+            "high_water_mark": manifest.get("high_water_mark"),
+            "snapshot_fingerprint": manifest.get("snapshot_fingerprint"),
+            "input_watermark": manifest["input_watermark"],
+            "artifacts": {name: manifest["artifacts"][name] for name in
+                          ("matches.jsonl", "events.json", "evidence.jsonl") if name in manifest["artifacts"]},
+            "limitations": ["Detached bundle integrity does not establish current rights or membership.",
+                            "Verify against the current producer generation before approving a draft."]}
 
 
 def _date(value: Any) -> datetime | None:
@@ -142,6 +212,8 @@ def _topic_match(rule: dict[str, Any], dataset_id: str, row: dict[str, Any]) -> 
     if rule["source_types"] and row.get("type") not in rule["source_types"]:
         return None
     rights = row.get("rights") if isinstance(row.get("rights"), dict) else {}
+    if rights.get("status") == "restricted":
+        return None
     permitted = rights.get("status") == "permitted" and bool(rights.get("permission_basis"))
     fields = {"title": str(row.get("title") or "")}
     source = row.get("source") if isinstance(row.get("source"), dict) else {}
@@ -164,17 +236,23 @@ def _topic_match(rule: dict[str, Any], dataset_id: str, row: dict[str, Any]) -> 
         return None
     source_url = _safe_source_url(source.get("url"))
     matched_fields = sorted({field for field, _ in include_hits} or {"title"})
+    permitted_assets = [asset for asset in row.get("assets", []) if isinstance(asset, dict)
+                        and asset.get("rights_status") == "permitted" and isinstance(asset.get("sha256"), str)]
     return {"topic_id": rule["id"], "rule_version": rule["version"], "dataset_id": dataset_id,
             "content_id": row["id"], "revision": row["revision"], "matched_fields": matched_fields,
             "reason": ("Matched include terms: " + ", ".join(sorted({term for _, term in include_hits}))) if include_hits else "No include terms configured; matched topic scope",
             "observed_at": row.get("fetched_at"), "language": language,
             "title": str(row.get("title") or ""), "content_type": row.get("type"),
             "published_at": source.get("published_at"), "source_id": source.get("source_id"),
-            "source_url": source_url, "rights_scope": "permitted_text" if "summary" in matched_fields or "content_text" in matched_fields else "metadata"}
+            "source_url": source_url, "asset_sha256": permitted_assets[0].get("sha256") if permitted_assets else None,
+            "rights_status": rights.get("status", "unknown"),
+            "rights_scope": "permitted_text" if "summary" in matched_fields or "content_text" in matched_fields else "metadata"}
 
 
-def _event_id(topic_id: str, dataset_id: str, title_key: str, first_member: str) -> str:
-    seed = "\0".join((topic_id, dataset_id, title_key, first_member))
+def _event_id(topic_id: str, dataset_id: str, stable_anchor: str) -> str:
+    # A ContentItem identity is stable when its payload revision changes. The
+    # event title and revision are deliberately excluded from this seed.
+    seed = "\0".join((topic_id, dataset_id, stable_anchor))
     return "evt-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
@@ -183,18 +261,18 @@ def _events(matches: list[dict[str, Any]], rule: dict[str, Any]) -> list[dict[st
     singles = []
     for match in matches:
         title_key = _normalize_title(match["title"])
-        observed = _date(match.get("published_at")) or _date(match.get("observed_at"))
-        if not title_key or observed is None:
-            singles.append((match, title_key or match["content_id"], observed))
+        published = _date(match.get("published_at"))
+        if not title_key or published is None:
+            singles.append((match, title_key or match["content_id"], published))
         else:
             groups.setdefault((match["dataset_id"], title_key), []).append(match)
     result = []
     for (dataset_id, title_key), items in groups.items():
-        items.sort(key=lambda row: (_date(row.get("published_at")) or _date(row.get("observed_at")), row["content_id"]))
+        items.sort(key=lambda row: (_date(row.get("published_at")), row["content_id"]))
         clusters: list[list[dict[str, Any]]] = []
         for item in items:
-            stamp = _date(item.get("published_at")) or _date(item.get("observed_at"))
-            if not clusters or (stamp - (_date(clusters[-1][0].get("published_at")) or _date(clusters[-1][0].get("observed_at")))).total_seconds() > rule["time_window_days"] * 86400:
+            stamp = _date(item.get("published_at"))
+            if not clusters or (stamp - _date(clusters[-1][0].get("published_at"))).total_seconds() > rule["time_window_days"] * 86400:
                 clusters.append([item])
             else:
                 clusters[-1].append(item)
@@ -213,20 +291,32 @@ def _make_event(rule: dict[str, Any], dataset_id: str, title_key: str, items: li
     evidence = []
     for item in items:
         for field in item["matched_fields"]:
-            evidence.append({"content_id": item["content_id"], "revision": item["revision"],
+            record = {"dataset_id": dataset_id, "content_id": item["content_id"], "revision": item["revision"],
                              "source_url": item["source_url"], "field": field,
-                             "rights_scope": item["rights_scope"], "observed_at": item.get("observed_at")})
-    identity_item = min(items, key=lambda item: (_date(item.get("observed_at")) or _date(item.get("published_at"))
-                                                  or datetime.max.replace(tzinfo=timezone.utc), item["content_id"]))
-    first_member = f"{identity_item['content_id']}@{identity_item['revision']}"
-    return {"event_id": _event_id(rule["id"], dataset_id, title_key, first_member),
+                             "rights_scope": item["rights_scope"], "observed_at": item.get("observed_at"),
+                             "published_at": item.get("published_at"), "asset_sha256": item.get("asset_sha256"),
+                             "rights_status": item.get("rights_status", "unknown")}
+            record["evidence_id"] = "ev-" + _hash(_json_bytes(record))[:24]
+            record["event_id"] = None
+            record["generation"] = None
+            evidence.append(record)
+    identity_item = min(items, key=lambda item: item["content_id"])
+    stable_anchor = identity_item["content_id"]
+    observed_times = sorted((i.get("observed_at") for i in items if i.get("observed_at")),
+                            key=lambda value: (_date(value) or datetime.max.replace(tzinfo=timezone.utc), value))
+    published_times = sorted((i.get("published_at") for i in items if _date(i.get("published_at"))),
+                             key=lambda value: (_date(value), value))
+    return {"event_id": _event_id(rule["id"], dataset_id, stable_anchor),
             "topic_id": rule["id"], "dataset_id": dataset_id, "status": "candidate",
-            "title": items[0]["title"], "first_seen": min((i.get("observed_at") for i in items if i.get("observed_at")), default=None),
-            "last_seen": max((i.get("observed_at") for i in items if i.get("observed_at")), default=None),
+            "title": items[0]["title"], "first_seen": observed_times[0] if observed_times else None,
+            "last_seen": observed_times[-1] if observed_times else None,
+            "published_at": published_times[0] if published_times else None,
             "event_time": None, "members": members, "evidence_refs": evidence,
             "independent_source_count": None,
             "merge_reason": "Exact normalized title within the configured time window; candidate only",
-            "algorithm_version": "1", "manual_decision_version": 0}
+            "algorithm_version": "2", "manual_decision_version": 0, "review_status": "unreviewed",
+            "lineage": {"kind": "base", "parent_event_ids": [], "superseded_event_ids": [],
+                        "decision_id": None, "stable_anchor": stable_anchor}}
 
 
 def _decisions_path(topic_dir: Path) -> Path:
@@ -235,12 +325,34 @@ def _decisions_path(topic_dir: Path) -> Path:
 
 def _read_decisions(topic_dir: Path) -> dict[str, Any]:
     try:
-        value = json.loads(_decisions_path(topic_dir).read_text(encoding="utf-8"))
-        if value.get("schema_version") == "1.0" and isinstance(value.get("decisions"), list):
-            return value
-    except (OSError, ValueError, AttributeError):
-        pass
-    return {"schema_version": "1.0", "version": 0, "decisions": []}
+        path = _decisions_path(topic_dir)
+        if path.stat().st_size > 16_000_000:
+            raise ResearchError("decision journal exceeds the 16 MB limit")
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except ResearchError:
+        raise
+    except FileNotFoundError:
+        return {"schema_version": "1.0", "version": 0, "decisions": []}
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ResearchError("decision journal is unreadable; refusing to overwrite it") from exc
+    if (not isinstance(value, dict) or value.get("schema_version") != "1.0"
+            or not isinstance(value.get("version"), int) or isinstance(value.get("version"), bool)
+            or value["version"] < 0 or not isinstance(value.get("decisions"), list)
+            or value["version"] != len(value["decisions"])):
+        raise ResearchError("decision journal is corrupt or unsupported; refusing to overwrite it")
+    for index, entry in enumerate(value["decisions"], start=1):
+        if (not isinstance(entry, dict) or entry.get("version") != index
+                or entry.get("action") not in _ACTIONS or not isinstance(entry.get("event_id"), str)):
+            raise ResearchError("decision journal entry is corrupt; refusing to overwrite it")
+    return value
+
+
+def _review_fingerprint(event: dict[str, Any]) -> str:
+    evidence = [{key: value for key, value in reference.items() if key not in {"generation", "event_id"}}
+                for reference in event.get("evidence_refs", [])]
+    snapshot = {"members": sorted(event.get("members", []), key=lambda row: (row.get("content_id", ""), row.get("revision", -1))),
+                "evidence_refs": sorted(evidence, key=lambda row: (row.get("content_id", ""), row.get("revision", -1), row.get("field", "")))}
+    return _hash(_json_bytes(snapshot))
 
 
 def record_decision(config: dict[str, Any], topic_id: str, action: str, event_id: str, *,
@@ -251,44 +363,77 @@ def record_decision(config: dict[str, Any], topic_id: str, action: str, event_id
             or action not in _ACTIONS or not event_id.startswith("evt-")):
         raise ResearchError("invalid decision action or event id")
     topic_dir = resolve_data_root(config) / "research" / topic_id
-    _, _, visible_events = read_research(config, topic_id)
-    visible_by_id = {event["event_id"]: event for event in visible_events}
-    if event_id not in visible_by_id:
-        raise ResearchError("event candidate is not in the current research generation")
-    state = _read_decisions(topic_dir)
-    if expected_version is not None and expected_version != state["version"]:
-        raise ResearchError("DECISION_VERSION_CONFLICT")
-    if action == "split" and (not isinstance(member, dict) or not isinstance(member.get("content_id"), str) or not isinstance(member.get("revision"), int)):
-        raise ResearchError("split requires one content_id and revision")
-    if action == "merge" and (not other_event_ids or event_id not in other_event_ids):
-        raise ResearchError("merge requires at least two event ids including event_id")
-    if action == "merge" and (len(set(other_event_ids or [])) < 2 or set(other_event_ids or []) - set(visible_by_id)):
-        raise ResearchError("merge event ids must be distinct candidates in the current generation")
-    if action == "merge" and len({visible_by_id[value]["dataset_id"] for value in set(other_event_ids or [])}) != 1:
-        raise ResearchError("events from different datasets cannot be merged")
-    if note is not None and (not isinstance(note, str) or len(note) > 500):
-        raise ResearchError("decision note is limited to 500 characters")
-    entry = {"decision_id": uuid.uuid4().hex, "action": action, "event_id": event_id,
-             "other_event_ids": sorted(set(other_event_ids or [])), "member": member,
-             "note": note, "actor": actor[:80],
-             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}
-    if action == "lock":
-        entry["locked_members"] = visible_by_id[event_id]["members"]
-    state["version"] += 1
-    entry["version"] = state["version"]
-    state["decisions"].append(entry)
-    _atomic_bytes(_decisions_path(topic_dir), _json_bytes(state))
-    return state
+    topic_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        lock = _SingleWriter(topic_dir / ".decisions.lock")
+    except StorageError as exc:
+        raise ResearchError("another decision writer holds the journal lock; retry") from exc
+    try:
+        # Read and compare the journal version while holding an OS-level lock.
+        # The expected version makes simultaneous stale clients fail explicitly.
+        _, _, visible_events = read_research(config, topic_id)
+        visible_by_id = {event["event_id"]: event for event in visible_events}
+        if event_id not in visible_by_id:
+            raise ResearchError("event candidate is not in the current research generation")
+        state = _read_decisions(topic_dir)
+        if expected_version is not None and expected_version != state["version"]:
+            raise ResearchError("DECISION_VERSION_CONFLICT")
+        if action == "split" and (not isinstance(member, dict) or not isinstance(member.get("content_id"), str)
+                                   or isinstance(member.get("revision"), bool) or not isinstance(member.get("revision"), int)):
+            raise ResearchError("split requires one content_id and revision")
+        if action == "merge" and (not other_event_ids or event_id not in other_event_ids):
+            raise ResearchError("merge requires at least two event ids including event_id")
+        if action == "merge" and (len(set(other_event_ids or [])) < 2 or set(other_event_ids or []) - set(visible_by_id)):
+            raise ResearchError("merge event ids must be distinct candidates in the current generation")
+        if action == "merge" and len({visible_by_id[value]["dataset_id"] for value in set(other_event_ids or [])}) != 1:
+            raise ResearchError("events from different datasets cannot be merged")
+        if note is not None and (not isinstance(note, str) or len(note) > 500):
+            raise ResearchError("decision note is limited to 500 characters")
+        if not isinstance(actor, str) or len(actor) > 80:
+            raise ResearchError("actor must be a string up to 80 characters")
+        reviewed = {event_id: _review_fingerprint(visible_by_id[event_id])}
+        if action == "merge":
+            reviewed = {candidate_id: _review_fingerprint(visible_by_id[candidate_id])
+                        for candidate_id in sorted(set(other_event_ids or []))}
+        entry = {"decision_id": uuid.uuid4().hex, "action": action, "event_id": event_id,
+                 "other_event_ids": sorted(set(other_event_ids or [])), "member": member,
+                 "note": note, "actor": actor,
+                 "reviewed_event_fingerprints": reviewed,
+                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}
+        if action == "lock":
+            entry["locked_members"] = visible_by_id[event_id]["members"]
+        if action == "split" and not any((m["content_id"], m["revision"]) == (member["content_id"], member["revision"])
+                                           for m in visible_by_id[event_id]["members"]):
+            raise ResearchError("split member is not part of the event")
+        state["version"] += 1
+        entry["version"] = state["version"]
+        state["decisions"].append(entry)
+        _atomic_bytes(_decisions_path(topic_dir), _json_bytes(state))
+        return state
+    finally:
+        lock.close()
 
 
 def _apply_decisions(events: list[dict[str, Any]], decisions: dict[str, Any], current_matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
     by_id = {event["event_id"]: event for event in events}
     current_refs = {(match["content_id"], match["revision"], match["dataset_id"]): match for match in current_matches}
+
+    def review_matches(decision: dict[str, Any], event_ids: list[str]) -> bool:
+        expected = decision.get("reviewed_event_fingerprints")
+        if not isinstance(expected, dict):
+            return False
+        return all(event_id in by_id and expected.get(event_id) == _review_fingerprint(by_id[event_id])
+                   for event_id in event_ids)
+
     for decision in decisions.get("decisions", []):
         action = decision.get("action")
         event_id = decision.get("event_id")
         if action == "split" and event_id in by_id:
             event = by_id[event_id]
+            if not review_matches(decision, [event_id]):
+                event["review_status"] = "stale"
+                event["stale_decision_version"] = decision["version"]
+                continue
             member = decision.get("member") or {}
             ref = (member.get("content_id"), member.get("revision"))
             selected = next((m for m in event["members"] if (m["content_id"], m["revision"]) == ref), None)
@@ -302,8 +447,13 @@ def _apply_decisions(events: list[dict[str, Any]], decisions: dict[str, Any], cu
                 if match:
                     split_event = _make_event({"id": event["topic_id"], "time_window_days": 1}, event["dataset_id"],
                                               _normalize_title(match["title"]) + " split " + decision["decision_id"], [match])
+                    split_event["event_id"] = "evt-" + _hash((event_id + "\0" + decision["decision_id"]).encode("utf-8"))[:24]
                     split_event["evidence_refs"] = evidence
                     split_event["manual_decision_version"] = decision["version"]
+                    split_event["review_status"] = "reviewed"
+                    split_event["lineage"] = {"kind": "split", "parent_event_ids": [event_id],
+                                               "superseded_event_ids": [], "decision_id": decision["decision_id"],
+                                               "stable_anchor": match["content_id"]}
                     by_id[split_event["event_id"]] = split_event
     for decision in decisions.get("decisions", []):
         if decision.get("action") != "merge":
@@ -313,6 +463,13 @@ def _apply_decisions(events: list[dict[str, Any]], decisions: dict[str, Any], cu
         sources = [by_id[event_id] for event_id in ids if event_id in by_id and event_id != decision.get("event_id")]
         if target is None or len(sources) < 1:
             continue
+        if not review_matches(decision, sorted(set(ids))):
+            for candidate_id in ids:
+                if candidate_id in by_id:
+                    by_id[candidate_id]["review_status"] = "stale"
+                    by_id[candidate_id]["stale_decision_version"] = decision["version"]
+            continue
+        parent_ids = sorted(set(ids))
         for extra in sources:
             if extra["dataset_id"] != target["dataset_id"]:
                 continue
@@ -321,6 +478,12 @@ def _apply_decisions(events: list[dict[str, Any]], decisions: dict[str, Any], cu
             by_id.pop(extra["event_id"], None)
         target["event_id"] = decision["event_id"]
         target["merge_reason"] = (decision.get("note") or "Manually merged")[:500]
+        target["review_status"] = "reviewed"
+        target["manual_decision_version"] = decision["version"]
+        target["lineage"] = {"kind": "merge", "parent_event_ids": parent_ids,
+                              "superseded_event_ids": [value for value in parent_ids if value != target["event_id"]],
+                              "decision_id": decision["decision_id"],
+                              "stable_anchor": target.get("lineage", {}).get("stable_anchor")}
     latest: dict[str, dict[str, Any]] = {}
     for decision in decisions.get("decisions", []):
         if decision.get("action") in {"confirm", "reject", "lock"}:
@@ -329,10 +492,16 @@ def _apply_decisions(events: list[dict[str, Any]], decisions: dict[str, Any], cu
         event = by_id.get(event_id)
         if not event:
             continue
+        if not review_matches(decision, [event_id]):
+            event["review_status"] = "stale"
+            event["status"] = "candidate"
+            event["stale_decision_version"] = decision["version"]
+            continue
         if decision["action"] == "confirm":
             event["status"] = "confirmed"
         elif decision["action"] == "reject":
             event["status"] = "rejected"
+        event["review_status"] = "reviewed"
         event["manual_decision_version"] = decision["version"]
         if decision["action"] == "lock":
             allowed = {(m.get("content_id"), m.get("revision")) for m in (decision.get("locked_members") or event["members"])}
@@ -357,10 +526,25 @@ def build_research(config: dict[str, Any], rule: dict[str, Any], dataset_ids: li
     if not rule["enabled"]:
         raise ResearchError("topic rule is disabled")
     root = resolve_data_root(config)
+    catalog_path = root / "catalog.json"
+    catalog_generation = None
+    if config["storage"]["mode"] == "file" and catalog_path.is_file():
+        catalog_generation = json.loads(catalog_path.read_text(encoding="utf-8")).get("generation")
     store = open_storage(config["storage"]["mode"], root, root / config["storage"].get("sqlite", "index.sqlite"),
                          read_only=True, max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
     try:
+        raw_db = getattr(store, "db", None) or getattr(getattr(store, "index", None), "db", None)
+        if raw_db is not None:
+            raw_db.execute("BEGIN")
         rows = [(dataset, row) for dataset in selected for row in store.export(dataset, history=False)]
+        try:
+            high_water_mark = store.change_page(0, 1).get("high_water_mark")
+        except StorageError:
+            high_water_mark = None
+        if catalog_generation is not None:
+            current_catalog_generation = json.loads(catalog_path.read_text(encoding="utf-8")).get("generation")
+            if catalog_generation != current_catalog_generation:
+                raise ResearchError("File store changed during research snapshot; rerun build")
     finally:
         store.close()
     input_digest = hashlib.sha256()
@@ -392,23 +576,44 @@ def build_research(config: dict[str, Any], rule: dict[str, Any], dataset_ids: li
     if not force:
         try:
             previous = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if previous.get("build_fingerprint") == build_fingerprint:
+            if previous.get("build_fingerprint") == build_fingerprint and previous.get("store_id"):
+                _verified_artifacts(topic_dir, previous)
+                bundle_path = topic_dir / "bundle_manifest.json"
+                if not bundle_path.exists():
+                    _atomic_bytes(bundle_path, _json_bytes(_bundle_manifest(previous)))
                 return previous
-        except (OSError, ValueError):
+        except (OSError, ValueError, ResearchError):
             pass
     generation = uuid.uuid4().hex
+    evidence_records = []
+    for event in events:
+        for reference in event["evidence_refs"]:
+            reference["event_id"] = event["event_id"]
+            reference["generation"] = generation
+            evidence_records.append(reference)
     match_body = b"".join((json.dumps(match, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
                          for match in matches)
     events_body = _json_bytes({"schema_version": "1.0", "events": events})
     rules_body = _json_bytes(rule)
+    evidence_body = b"".join((json.dumps(reference, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+                             for reference in sorted(evidence_records, key=lambda row: (row["dataset_id"], row["evidence_id"])))
+    bodies = {"matches.jsonl": match_body, "events.json": events_body,
+              "rules.json": rules_body, "evidence.jsonl": evidence_body}
+    if any(len(body) > MAX_RESEARCH_ARTIFACT_BYTES for body in bodies.values()):
+        raise ResearchError(f"research artifact exceeds {MAX_RESEARCH_ARTIFACT_BYTES} bytes")
     artifacts = {}
-    for name, body in (("matches.jsonl", match_body), ("events.json", events_body), ("rules.json", rules_body)):
+    for name, body in bodies.items():
         artifact_name = f"generation-{generation}.{name}"
         _atomic_bytes(topic_dir / artifact_name, body)
         artifacts[name] = {"relative_path": artifact_name, "sha256": _hash(body), "size_bytes": len(body)}
+    store_id = _store_identity(root)
+    file_mode = config["storage"]["mode"] == "file"
     manifest = {"schema_version": "1.0", "generation": generation,
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "store_id": store_id, "storage_mode": config["storage"]["mode"],
                 "topic_id": rule["id"], "dataset_ids": sorted(selected), "input_watermark": input_watermark,
+                "high_water_mark": None if file_mode else high_water_mark,
+                "snapshot_fingerprint": input_watermark if file_mode else None,
                 "rules_version": rules_version, "decision_version": decision_state["version"],
                 "build_fingerprint": build_fingerprint, "counts": {"items": len(rows), "matches": len(matches), "events": len(events)},
                 "artifacts": artifacts,
@@ -416,6 +621,7 @@ def build_research(config: dict[str, Any], rule: dict[str, Any], dataset_ids: li
                                 "Event groups require exact normalized titles within a time window; independent source count remains unknown.",
                                 "Only currently visible dataset members and rights-permitted text evidence are included."]}
     _atomic_bytes(manifest_path, _json_bytes(manifest))
+    _atomic_bytes(topic_dir / "bundle_manifest.json", _json_bytes(_bundle_manifest(manifest)))
     return manifest
 
 
@@ -425,18 +631,16 @@ def read_research(config: dict[str, Any], topic_id: str, dataset_id: str | None 
         raise ResearchError("invalid topic id")
     topic_dir = resolve_data_root(config) / "research" / topic_id
     def load_artifacts():
-        current_manifest = json.loads((topic_dir / "manifest.json").read_text(encoding="utf-8"))
-        current_artifacts = {}
-        for name, details in current_manifest.get("artifacts", {}).items():
-            relative = Path(details.get("relative_path", ""))
-            artifact = (topic_dir / relative).resolve()
-            if relative.is_absolute() or not artifact.is_relative_to(topic_dir.resolve()) or not artifact.is_file():
-                raise ResearchError("research artifact path is invalid")
-            body = artifact.read_bytes()
-            if _hash(body) != details.get("sha256") or len(body) != details.get("size_bytes"):
-                raise ResearchError("research artifact integrity check failed")
-            current_artifacts[name] = body
-        return current_manifest, current_artifacts
+        try:
+            manifest_path = topic_dir / "manifest.json"
+            if manifest_path.stat().st_size > 1_000_000:
+                raise ResearchError("research manifest exceeds 1 MB")
+            current_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except ResearchError:
+            raise
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise ResearchError("research manifest is missing or corrupt") from exc
+        return current_manifest, _verified_artifacts(topic_dir, current_manifest)
 
     manifest, decoded = load_artifacts()
     rule_body = decoded.get("rules.json")
@@ -465,6 +669,8 @@ def read_research(config: dict[str, Any], topic_id: str, dataset_id: str | None 
                 if not current or current.get("revision") != match.get("revision"):
                     continue
                 current_rights = current.get("rights", {})
+                if current_rights.get("status") == "restricted":
+                    continue
                 if match.get("rights_scope") == "permitted_text" and (current_rights.get("status") != "permitted" or not current_rights.get("permission_basis")):
                     continue
                 allowed.add((dataset, identity, match["revision"]))
@@ -503,4 +709,30 @@ def export_research(config: dict[str, Any], topic_id: str, output: str | Path, f
     destination = Path(output).expanduser().resolve()
     _atomic_bytes(destination, body)
     return {"path": str(destination), "sha256": _hash(body), "size_bytes": len(body), "generation": manifest["generation"]}
+
+
+def export_research_bundle(config: dict[str, Any], topic_id: str, output_dir: str | Path) -> dict[str, Any]:
+    manifest, _, _ = read_research(config, topic_id)
+    source_dir = resolve_data_root(config) / "research" / topic_id
+    bundle_path = source_dir / "bundle_manifest.json"
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    verified = _verified_artifacts(source_dir, bundle)
+    destination = Path(output_dir).expanduser().resolve()
+    if destination.exists():
+        raise ResearchError("bundle destination already exists")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".newsroom-bundle-", dir=destination.parent))
+    try:
+        for name, details in bundle["artifacts"].items():
+            relative = Path(details["relative_path"])
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ResearchError("bundle artifact path is invalid")
+            _atomic_bytes(staging / relative, verified[name])
+        _atomic_bytes(staging / "bundle_manifest.json", _json_bytes(bundle))
+        os.replace(staging, destination)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return {"path": str(destination / "bundle_manifest.json"), "generation": manifest["generation"],
+            "store_id": manifest["store_id"], "artifact_count": len(bundle["artifacts"])}
 

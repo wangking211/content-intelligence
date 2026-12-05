@@ -74,7 +74,7 @@ def test_research_rebuild_removes_revoked_members_and_hash_verification_detects_
     assert matches == [] and events == []
     artifact = tmp_path / "data" / "research" / "safety" / rebuilt["artifacts"]["events.json"]["relative_path"]
     artifact.write_text("{}", encoding="utf-8")
-    with pytest.raises(ResearchError, match="integrity"):
+    with pytest.raises(ResearchError, match="integrity|size mismatch"):
         read_research(config, "safety")
 
 
@@ -158,6 +158,8 @@ def test_manual_split_merge_and_lock_survive_rebuild_without_false_confirmation(
     _, _, split_events = read_research(config, "rates")
     same_title = [event for event in split_events if event["title"] == grouped["title"]]
     assert sorted(len(event["members"]) for event in same_title) == [1, 2]
+    assert any(event["lineage"]["kind"] == "split" and event["lineage"]["parent_event_ids"] == [grouped["event_id"]]
+               for event in same_title)
     merged_ids = [event["event_id"] for event in same_title]
     target_id = grouped["event_id"]
     state = record_decision(config, "rates", "merge", target_id, expected_version=1,
@@ -167,6 +169,7 @@ def test_manual_split_merge_and_lock_survive_rebuild_without_false_confirmation(
     _, _, merged_events = read_research(config, "rates")
     merged = next(event for event in merged_events if event["event_id"] == target_id)
     assert len(merged["members"]) == 3 and merged["status"] == "candidate"
+    assert merged["lineage"]["kind"] == "merge" and len(merged["lineage"]["parent_event_ids"]) == 2
 
     record_decision(config, "rates", "lock", target_id, expected_version=2)
     store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
@@ -177,7 +180,77 @@ def test_manual_split_merge_and_lock_survive_rebuild_without_false_confirmation(
     build_research(config, rule)
     _, _, locked_events = read_research(config, "rates")
     locked = next(event for event in locked_events if event["event_id"] == target_id)
-    assert len(locked["members"]) == 3 and locked["status"] == "candidate"
+    assert len(locked["members"]) == 4 and locked["status"] == "candidate"
+    assert locked["review_status"] == "stale"
+
+
+def test_event_identity_survives_revision_but_review_becomes_stale(tmp_path):
+    config = _config(tmp_path)
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    store.put("news", _item("stable-id", "AI policy notice"))
+    store.close()
+    rule = {"id": "stable", "dataset_ids": ["news"], "include_terms": ["AI"]}
+    build_research(config, rule)
+    _, _, initial = read_research(config, "stable")
+    event_id = initial[0]["event_id"]
+    record_decision(config, "stable", "confirm", event_id, expected_version=0)
+
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    revised = _item("stable-id", "AI policy notice" )
+    revised["metadata"]["summary"] = "Changed source evidence"
+    store.put("news", revised)
+    store.close()
+    build_research(config, rule)
+    _, _, current = read_research(config, "stable")
+    assert current[0]["event_id"] == event_id
+    assert current[0]["members"][0]["revision"] == 2
+    assert current[0]["status"] == "candidate"
+    assert current[0]["review_status"] == "stale"
+
+
+def test_decision_journal_concurrent_writes_and_corruption_fail_closed(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    config = _config(tmp_path)
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    store.put("news", _item("race", "AI update"))
+    store.close()
+    build_research(config, {"id": "race-topic", "dataset_ids": ["news"], "include_terms": ["AI"]})
+    _, _, events = read_research(config, "race-topic")
+    event_id = events[0]["event_id"]
+
+    def write(action):
+        try:
+            return record_decision(config, "race-topic", action, event_id, expected_version=0)
+        except ResearchError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(write, ["confirm", "reject"]))
+    assert sum(isinstance(outcome, dict) for outcome in outcomes) == 1
+    journal = tmp_path / "data" / "research" / "race-topic" / "decisions.json"
+    parsed = json.loads(journal.read_text(encoding="utf-8"))
+    assert parsed["version"] == 1 and len(parsed["decisions"]) == 1
+    journal.write_text("{truncated", encoding="utf-8")
+    with pytest.raises(ResearchError, match="corrupt|unreadable"):
+        record_decision(config, "race-topic", "confirm", event_id)
+
+
+def test_decision_journal_atomic_failure_preserves_previous_commit(tmp_path, monkeypatch):
+    import content_intelligence.research as research
+    config = _config(tmp_path)
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    store.put("news", _item("atomic", "AI update"))
+    store.close()
+    build_research(config, {"id": "atomic-topic", "dataset_ids": ["news"], "include_terms": ["AI"]})
+    _, _, events = read_research(config, "atomic-topic")
+    record_decision(config, "atomic-topic", "confirm", events[0]["event_id"], expected_version=0)
+    journal = tmp_path / "data" / "research" / "atomic-topic" / "decisions.json"
+    committed = journal.read_bytes()
+    monkeypatch.setattr(research, "_atomic_bytes", lambda *_args: (_ for _ in ()).throw(OSError("crash before replace")))
+    with pytest.raises(OSError, match="crash"):
+        record_decision(config, "atomic-topic", "reject", events[0]["event_id"], expected_version=1)
+    assert journal.read_bytes() == committed
 
 
 def test_cdc_consumer_records_rights_withdrawal_and_resync_invalidations():
@@ -192,11 +265,13 @@ def test_cdc_consumer_records_rights_withdrawal_and_resync_invalidations():
     state, applied = consume_page({"cursor": 0, "seen_event_ids": []}, {"events": [
         {"event_id": "created", "sequence": 1, "event_type": "content.created", "entity_id": "item-1"},
         {"event_id": "rights", "sequence": 2, "event_type": "asset.rights_downgraded", "entity_id": "item-1", "dataset_id": "news"},
-        {"event_id": "withdrawn", "sequence": 3, "event_type": "content.withdrawn", "entity_id": "item-2"}],
-        "next_cursor": 3, "high_water_mark": 3})
-    assert len(applied) == 3
-    assert state["refresh_required"] == ["item-1"]
-    assert {event["event_type"] for event in state["invalidations"]} == {"asset.rights_downgraded", "content.withdrawn"}
+        {"event_id": "withdrawn", "sequence": 3, "event_type": "content.withdrawn", "entity_id": "item-2"},
+        {"event_id": "revision", "sequence": 4, "event_type": "content.revised", "entity_id": "item-3", "revision": 2}],
+        "next_cursor": 4, "high_water_mark": 4})
+    assert len(applied) == 4
+    assert state["refresh_required"] == ["item-1", "item-3"]
+    assert {event["event_type"] for event in state["invalidations"]} == {
+        "asset.rights_downgraded", "content.withdrawn", "content.revised"}
     state, applied = consume_page(state, {"events": [], "high_water_mark": 10, "resync_required": True})
     assert applied == [] and state["resync_required"] is True and state["cursor"] == 10
     assert state["invalidations"][0]["scope"] == "all"
@@ -258,6 +333,11 @@ def test_research_cli_build_query_export_and_standard_library_reader(tmp_path, c
     assert main(["research", "export", "--config", str(config_path), "--topic", "policy",
                  "--format", "jsonl", "--output", str(output)]) == 0
     assert json.loads(capsys.readouterr().out)["size_bytes"] > 0
+    bundle_dir = tmp_path / "detached-bundle"
+    assert main(["research", "bundle", "--config", str(config_path), "--topic", "policy",
+                 "--output-dir", str(bundle_dir)]) == 0
+    bundle_info = json.loads(capsys.readouterr().out)
+    assert bundle_info["artifact_count"] == 3
 
     example_path = Path(__file__).resolve().parents[1] / "examples"
     import sys
@@ -266,6 +346,145 @@ def test_research_cli_build_query_export_and_standard_library_reader(tmp_path, c
         from read_research_package import read_package
     finally:
         sys.path.pop(0)
-    package = read_package(tmp_path / "data" / "research" / "policy" / "manifest.json")
+    package = read_package(bundle_dir / "bundle_manifest.json")
     assert len(json.loads(package["artifacts"]["events.json"].read_text(encoding="utf-8"))["events"]) == 1
+    import subprocess
+    result = subprocess.run([sys.executable, "-I", str(example_path / "read_research_package.py"),
+                             str(bundle_dir / "bundle_manifest.json")], check=True, capture_output=True, text=True)
+    assert json.loads(result.stdout)["current_status"] == "unverified_current"
+    bundle_manifest_path = bundle_dir / "bundle_manifest.json"
+    original_bundle = json.loads(bundle_manifest_path.read_text(encoding="utf-8"))
+    compatible = {**original_bundle, "future_manifest_field": {"revision": "next"},
+                  "artifacts": {**original_bundle["artifacts"],
+                                "events.json": {**original_bundle["artifacts"]["events.json"], "future_artifact_field": True}}}
+    bundle_manifest_path.write_text(json.dumps(compatible), encoding="utf-8")
+    assert read_package(bundle_manifest_path)["manifest"]["future_manifest_field"]["revision"] == "next"
+    invalid_bundle = {**original_bundle, "artifacts": {**original_bundle["artifacts"],
+        "events.json": {**original_bundle["artifacts"]["events.json"], "relative_path": "../escape.json"}}}
+    bundle_manifest_path.write_text(json.dumps(invalid_bundle), encoding="utf-8")
+    with pytest.raises(ValueError, match="unsafe"):
+        read_package(bundle_manifest_path)
+    oversized = {**original_bundle, "artifacts": {**original_bundle["artifacts"],
+        "events.json": {**original_bundle["artifacts"]["events.json"], "size_bytes": 128_000_001}}}
+    bundle_manifest_path.write_text(json.dumps(oversized), encoding="utf-8")
+    with pytest.raises(ValueError, match="size"):
+        read_package(bundle_manifest_path)
+
+
+def test_newsroom_validator_rejects_bad_refs_and_stales_approved_draft_on_revision(tmp_path):
+    import sys
+    from pathlib import Path
+    from content_intelligence.research import export_research_bundle
+    script_dir = Path(__file__).resolve().parents[1] / "examples" / "skills" / "newsroom" / "scripts"
+    sys.path.insert(0, str(script_dir))
+    try:
+        from newsroom import _hash_json, read_package, validate_draft
+    finally:
+        sys.path.pop(0)
+
+    config = _config(tmp_path)
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    store.put("news", _item("news-1", "AI lab releases a research update"))
+    store.close()
+    build_research(config, {"id": "newsroom", "dataset_ids": ["news"], "include_terms": ["AI"]})
+    detached = export_research_bundle(config, "newsroom", tmp_path / "detached")
+    detached_path = Path(detached["path"])
+    package = read_package(detached_path)
+    evidence = next(iter(package["evidence"].values()))
+    draft = {"schema_version": "1.0", "draft_id": "daily-1", "revision": 1,
+        "created_at": "2026-12-05T09:00:00+08:00", "language": "zh-CN", "topic": "AI",
+        "time_window": {"start": "2026-12-04T00:00:00+08:00", "end": "2026-12-05T09:00:00+08:00",
+                         "timezone": "Asia/Shanghai"},
+        "input_bundle_hash": package["manifest_sha256"], "status": "approved",
+        "claims": [{"claim_id": "c1", "text": "来源标题显示发布了一项研究更新。", "kind": "fact",
+                    "scope": "metadata", "evidence_ids": [evidence["evidence_id"]]}],
+        "sections": [{"heading": "研究动态", "text": "来源标题显示发布了一项研究更新。", "claim_ids": ["c1"]}],
+        "citations": [{"evidence_id": evidence["evidence_id"], "label": "来源标题", "url": evidence["source_url"]}],
+        "limitations": ["仅据来源标题，不推断正文事实。"],
+        "review": {"actor": "fixture-editor", "reviewed_at": "2026-12-05T09:30:00+08:00",
+                   "draft_hash": None, "evidence_watermark": package["manifest"]["input_watermark"]}}
+    draft["review"]["draft_hash"] = _hash_json({key: value for key, value in draft.items() if key != "review"})
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
+    current_path = tmp_path / "data" / "research" / "newsroom" / "bundle_manifest.json"
+    assert validate_draft(detached_path, draft_path, current_bundle_path=current_path)["decision"] == "approved"
+
+    edited_draft = {**draft, "claims": [{**draft["claims"][0], "text": "草稿内容已编辑但审批尚未更新。"}]}
+    edited_path = tmp_path / "edited-draft.json"
+    edited_path.write_text(json.dumps(edited_draft, ensure_ascii=False), encoding="utf-8")
+    assert validate_draft(detached_path, edited_path, current_bundle_path=current_path)["decision"] == "stale"
+
+    bad_draft = {**draft, "claims": [{**draft["claims"][0], "evidence_ids": ["ev-missing"]}]}
+    bad_draft_path = tmp_path / "bad-draft.json"
+    bad_draft_path.write_text(json.dumps(bad_draft), encoding="utf-8")
+    assert validate_draft(detached_path, bad_draft_path, current_bundle_path=current_path)["decision"] == "blocked"
+
+    revised = _item("news-1", "AI lab releases a research update")
+    revised["metadata"]["summary"] = "new revision to invalidate review"
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    store.put("news", revised)
+    store.close()
+    build_research(config, {"id": "newsroom", "dataset_ids": ["news"], "include_terms": ["AI"]})
+    result = validate_draft(detached_path, draft_path, current_bundle_path=current_path)
+    assert result["decision"] == "stale" and not result["review_valid"]
+
+    state_path = tmp_path / "resync.json"
+    state_path.write_text(json.dumps({"resync_required": True, "invalidations": []}), encoding="utf-8")
+    result = validate_draft(detached_path, draft_path, current_bundle_path=current_path,
+                            consumer_state_path=state_path)
+    assert result["decision"] == "stale" and any("resync" in reason for reason in result["stale_reasons"])
+
+
+def test_file_snapshot_change_requires_full_reconciliation(tmp_path):
+    import sys
+    from pathlib import Path
+    import yaml
+    from content_intelligence.research import export_research_bundle
+    from content_intelligence.storage import FileStorage
+    example = Path(__file__).resolve().parents[1] / "examples"
+    sys.path.insert(0, str(example))
+    try:
+        from consume_changes import reconcile_file_snapshot
+    finally:
+        sys.path.pop(0)
+    config_path = tmp_path / "file-config.yaml"
+    data = {"schema_version": "1.0", "storage": {"mode": "file", "root": "file-data"},
+            "providers": {}, "datasets": [{"id": "news", "sources": []}]}
+    config_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    config = {**data, "_config_dir": str(tmp_path)}
+    store = FileStorage(tmp_path / "file-data")
+    store.put("news", _item("file-1", "AI release note"))
+    store.close()
+    rule = {"id": "file-topic", "dataset_ids": ["news"], "include_terms": ["AI"]}
+    build_research(config, rule)
+    bundle = export_research_bundle(config, "file-topic", tmp_path / "file-bundle-1")["path"]
+    state, changed = reconcile_file_snapshot({}, bundle)
+    assert changed and state["resync_required"]
+    state["resync_required"] = False
+    state["invalidations"] = []
+    store = FileStorage(tmp_path / "file-data")
+    revised = _item("file-1", "AI release note")
+    revised["metadata"]["summary"] = "another version"
+    store.put("news", revised)
+    store.close()
+    build_research(config, rule)
+    bundle2 = export_research_bundle(config, "file-topic", tmp_path / "file-bundle-2")["path"]
+    state, changed = reconcile_file_snapshot(state, bundle2)
+    assert changed and state["resync_required"] and state["invalidations"][0]["scope"] == "all"
+
+
+def test_newsroom_skill_is_portable_and_consumer_scripts_use_only_stdlib():
+    import ast
+    from pathlib import Path
+    skill_root = Path(__file__).resolve().parents[1] / "examples" / "skills" / "newsroom"
+    skill_text = (skill_root / "SKILL.md").read_text(encoding="utf-8")
+    assert skill_text.startswith("---\nname: newsroom\ndescription:")
+    assert "publish" in skill_text.lower() and "untrusted" in skill_text.lower()
+    for script in (skill_root / "scripts").glob("*.py"):
+        tree = ast.parse(script.read_text(encoding="utf-8"))
+        roots = {alias.name.split(".")[0] for node in ast.walk(tree)
+                 if isinstance(node, ast.Import) for alias in node.names}
+        roots.update(node.module.split(".")[0] for node in ast.walk(tree)
+                     if isinstance(node, ast.ImportFrom) and node.module)
+        assert "content_intelligence" not in roots and "openai" not in roots and "anthropic" not in roots
 

@@ -121,6 +121,10 @@ def _parser() -> argparse.ArgumentParser:
     research_export.add_argument("--dataset")
     research_export.add_argument("--format", choices=("json", "jsonl", "markdown"), default="jsonl")
     research_export.add_argument("--output", required=True)
+    research_bundle = research_commands.add_parser("bundle", help="copy a verified detached evidence bundle for an external reader")
+    research_bundle.add_argument("--config", default="config.yaml")
+    research_bundle.add_argument("--topic", required=True)
+    research_bundle.add_argument("--output-dir", required=True)
     research_decide = research_commands.add_parser("decide", help="persist an operator decision about event candidates")
     research_decide.add_argument("--config", default="config.yaml")
     research_decide.add_argument("--topic", required=True)
@@ -276,6 +280,11 @@ def _run_action(args) -> int:
                 return 0
             if args.research_command == "export":
                 result = export_research(config, args.topic, args.output, args.format, args.dataset)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return 0
+            if args.research_command == "bundle":
+                from content_intelligence.research import export_research_bundle
+                result = export_research_bundle(config, args.topic, args.output_dir)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
             if args.research_command == "decide":

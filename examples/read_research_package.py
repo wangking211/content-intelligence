@@ -1,40 +1,31 @@
-"""Validate a Content Intelligence research package using only Python's standard library."""
+"""Validate and read a research bundle using the portable newsroom stdlib reader."""
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
+import sys
 from pathlib import Path
 
-
-def read_package(manifest_path: str | Path) -> dict:
-    manifest_path = Path(manifest_path).expanduser().resolve()
-    root = manifest_path.parent
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    artifacts = {}
-    for name, record in manifest.get("artifacts", {}).items():
-        relative = Path(record["relative_path"])
-        path = (root / relative).resolve()
-        if relative.is_absolute() or not path.is_relative_to(root) or not path.is_file():
-            raise ValueError(f"unsafe or missing artifact: {name}")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if digest != record.get("sha256") or path.stat().st_size != record.get("size_bytes"):
-            raise ValueError(f"artifact integrity mismatch: {name}")
-        artifacts[name] = path
-    return {"manifest": manifest, "artifacts": artifacts}
+_SCRIPT_DIR = Path(__file__).resolve().parent / "skills" / "newsroom" / "scripts"
+sys.path.insert(0, str(_SCRIPT_DIR))
+try:
+    from newsroom import read_package
+finally:
+    sys.path.remove(str(_SCRIPT_DIR))
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("manifest", help="path to research manifest.json")
+    parser = argparse.ArgumentParser(description="Read a detached ResearchBundle using Python standard library only")
+    parser.add_argument("manifest", help="path to bundle_manifest.json")
     args = parser.parse_args()
     package = read_package(args.manifest)
-    events = json.loads(package["artifacts"]["events.json"].read_text(encoding="utf-8"))["events"]
     print(json.dumps({"generation": package["manifest"]["generation"],
-                      "counts": package["manifest"]["counts"], "events": len(events)}, ensure_ascii=False))
+                      "store_id": package["manifest"]["store_id"],
+                      "events": len(package["events"]),
+                      "evidence": len(package["evidence"]),
+                      "current_status": package["current_status"]}, ensure_ascii=False))
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
