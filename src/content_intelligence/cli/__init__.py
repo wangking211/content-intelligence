@@ -126,6 +126,12 @@ def _parser() -> argparse.ArgumentParser:
     research_bundle.add_argument("--config", default="config.yaml")
     research_bundle.add_argument("--topic", required=True)
     research_bundle.add_argument("--output-dir", required=True)
+    research_bundle.add_argument("--dataset")
+    research_publish = research_commands.add_parser("publish", help="publish an immutable dataset-scoped bundle and atomically switch its trusted pointer")
+    research_publish.add_argument("--config", default="config.yaml")
+    research_publish.add_argument("--topic", required=True)
+    research_publish.add_argument("--dataset", required=True)
+    research_publish.add_argument("--output-root", required=True, help="operator-managed trusted directory with restricted write access")
     research_decide = research_commands.add_parser("decide", help="persist an operator decision about event candidates")
     research_decide.add_argument("--config", default="config.yaml")
     research_decide.add_argument("--topic", required=True)
@@ -285,9 +291,14 @@ def _run_action(args) -> int:
                 return 0
             if args.research_command == "bundle":
                 from content_intelligence.research import export_research_bundle
-                result = export_research_bundle(config, args.topic, args.output_dir)
+                result = export_research_bundle(config, args.topic, args.output_dir, dataset_id=args.dataset)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
+            if args.research_command == "publish":
+                from content_intelligence.research import publish_research_bundle
+                result = publish_research_bundle(config, args.topic, args.dataset, args.output_root)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return 0 if result.get("status") == "approved" else 2
             if args.research_command == "decide":
                 member = None
                 if args.member_id is not None or args.revision is not None:

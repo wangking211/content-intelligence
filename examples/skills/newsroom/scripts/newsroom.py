@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from urllib.parse import parse_qsl, urlsplit
 
@@ -45,6 +46,10 @@ def _hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _has_symlink_component(path: Path) -> bool:
+    return any(component.is_symlink() for component in (path, *path.parents))
+
+
 def _hash_json(value) -> str:
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -67,7 +72,10 @@ def _check_no_body(value, path="record"):
 
 
 def read_package(manifest_path: str | Path) -> dict:
-    manifest_path = Path(manifest_path).expanduser().resolve()
+    original_manifest_path = Path(manifest_path).expanduser()
+    if _has_symlink_component(original_manifest_path.absolute()):
+        raise ValueError("bundle manifest must not be a symbolic link")
+    manifest_path = original_manifest_path.resolve()
     root = manifest_path.parent
     manifest = _load_json(manifest_path, MAX_MANIFEST_BYTES)
     manifest_sha256 = _hash_file(manifest_path)
@@ -82,6 +90,50 @@ def read_package(manifest_path: str | Path) -> dict:
         raise ValueError("bundle dataset_ids are invalid")
     if not manifest["dataset_ids"] or len(set(manifest["dataset_ids"])) != len(manifest["dataset_ids"]):
         raise ValueError("bundle dataset_ids must be non-empty and distinct")
+    if manifest.get("dataset_id") is not None:
+        if manifest["dataset_ids"] != [manifest["dataset_id"]]:
+            raise ValueError("bundle dataset scope is not exact")
+        scope = manifest.get("dataset_scope")
+        if not isinstance(scope, dict) or scope.get("complete") is not True or scope.get("dataset_id") != manifest["dataset_id"]:
+            raise ValueError("bundle does not attest a complete dataset snapshot")
+    producer_record = manifest.get("producer_manifest")
+    producer_manifest = None
+    if producer_record is not None:
+        if not isinstance(producer_record, dict):
+            raise ValueError("producer manifest record is invalid")
+        relative = Path(producer_record.get("relative_path", ""))
+        if (relative.is_absolute() or relative.drive or ".." in relative.parts
+                or "\\" in producer_record.get("relative_path", "") or ":" in producer_record.get("relative_path", "")):
+            raise ValueError("unsafe producer manifest path")
+        candidate = root / relative
+        if any(parent.is_symlink() for parent in [candidate, *candidate.parents] if parent != root.parent):
+            raise ValueError("producer manifest path contains a symbolic link")
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            raise ValueError("producer manifest is missing or outside bundle root")
+        if (resolved.stat().st_size != producer_record.get("size_bytes")
+                or _hash_file(resolved) != manifest.get("manifest_sha256")
+                or manifest.get("manifest_sha256") != producer_record.get("sha256")):
+            raise ValueError("producer manifest integrity mismatch")
+        producer_manifest = _load_json(resolved, MAX_MANIFEST_BYTES)
+        if (producer_manifest.get("generation") != manifest["generation"]
+                or producer_manifest.get("store_id") != manifest["store_id"]
+                or producer_manifest.get("dataset_ids") != manifest["dataset_ids"]):
+            raise ValueError("producer manifest identity or scope mismatch")
+    authorization = manifest.get("authorization")
+    if authorization is None:
+        authorization = {"status": "unknown", "reason_code": "LEGACY_BUNDLE_HAS_NO_AUTHORIZATION"}
+    if (not isinstance(authorization, dict)
+            or authorization.get("status") not in {"approved", "blocked", "unknown"}):
+        raise ValueError("bundle authorization status is invalid")
+    expires = authorization.get("valid_until")
+    if expires:
+        try:
+            parsed_expiry = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("bundle authorization expiry is invalid") from exc
+        if parsed_expiry.tzinfo is None or parsed_expiry <= datetime.now(timezone.utc):
+            authorization = {**authorization, "status": "blocked", "reason_code": "AUTHORIZATION_EXPIRED"}
     declared = manifest["artifacts"]
     if not isinstance(declared, dict) or not 1 <= len(declared) <= MAX_ARTIFACTS:
         raise ValueError("bundle artifact list is invalid")
@@ -95,7 +147,10 @@ def read_package(manifest_path: str | Path) -> dict:
         if (relative.is_absolute() or relative.drive or ".." in relative.parts
                 or "\\" in record.get("relative_path", "") or ":" in record.get("relative_path", "")):
             raise ValueError(f"unsafe artifact path: {name}")
-        artifact = (root / relative).resolve()
+        candidate = root / relative
+        if any(parent.is_symlink() for parent in [candidate, *candidate.parents] if parent != root.parent):
+            raise ValueError(f"symbolic link is not allowed in artifact path: {name}")
+        artifact = candidate.resolve()
         if not artifact.is_relative_to(root) or not artifact.is_file():
             raise ValueError(f"unsafe or missing artifact: {name}")
         size = record.get("size_bytes")
@@ -157,9 +212,55 @@ def read_package(manifest_path: str | Path) -> dict:
                 if (canonical.get("event_id") != event.get("event_id")
                         or (canonical.get("dataset_id"), canonical.get("content_id"), canonical.get("revision")) not in member_keys):
                     raise ValueError("event evidence does not resolve to a current event member")
+    current_status = "unverified_current"
+    if authorization.get("status") != "approved":
+        current_status = "authorization_blocked"
     return {"manifest": manifest, "manifest_sha256": manifest_sha256,
             "artifacts": artifacts, "evidence": evidence,
-            "events": events, "current_status": "unverified_current"}
+            "events": events, "current_status": current_status,
+            "authorization": authorization, "producer_manifest": producer_manifest}
+
+
+def read_current_package(trusted_root: str | Path, dataset_id: str, topic_id: str) -> dict:
+    if any(not isinstance(value, str) or not value or value in {".", ".."}
+           or "/" in value or "\\" in value or ":" in value for value in (dataset_id, topic_id)):
+        raise ValueError("dataset/topic path is invalid")
+    root_input = Path(trusted_root).expanduser()
+    if _has_symlink_component(root_input.absolute()):
+        raise ValueError("trusted root must not be a symbolic link")
+    root = root_input.resolve()
+    scope = root / dataset_id / topic_id
+    pointer_path = scope / "current.json"
+    if (scope.is_symlink() or (root / dataset_id).is_symlink() or pointer_path.is_symlink()
+            or not pointer_path.resolve().is_relative_to(root)):
+        raise ValueError("current pointer path is unsafe")
+    pointer = _load_json(pointer_path, MAX_MANIFEST_BYTES)
+    if (pointer.get("status") != "approved" or pointer.get("dataset_id") != dataset_id
+            or pointer.get("topic_id") != topic_id):
+        raise ValueError("current publication is not approved for this dataset/topic")
+    relative = Path(pointer.get("bundle_relative_path", ""))
+    if (relative.is_absolute() or relative.drive or ".." in relative.parts
+            or "\\" in pointer.get("bundle_relative_path", "") or ":" in pointer.get("bundle_relative_path", "")):
+        raise ValueError("current publication path is unsafe")
+    bundle_path = scope / relative
+    if any(parent.is_symlink() for parent in [bundle_path, *bundle_path.parents] if parent != root.parent):
+        raise ValueError("current publication contains a symbolic link")
+    resolved_bundle = bundle_path.resolve()
+    if not resolved_bundle.is_relative_to(root) or _hash_file(resolved_bundle) != pointer.get("bundle_manifest_sha256"):
+        raise ValueError("current publication pointer integrity mismatch")
+    package = read_package(resolved_bundle)
+    manifest = package["manifest"]
+    comparisons = (("manifest_sha256", "manifest_sha256"), ("store_id", "store_id"),
+                   ("generation", "generation"), ("watermark", "watermark"),
+                   ("rights_register_sha256", "rights_register_sha256"))
+    for pointer_key, manifest_key in comparisons:
+        if pointer.get(pointer_key) != manifest.get(manifest_key):
+            raise ValueError(f"current publication pointer {pointer_key} mismatch")
+    if manifest.get("dataset_id") != dataset_id or package["authorization"].get("status") != "approved":
+        raise ValueError("current publication scope or authorization is invalid")
+    package["current_status"] = "verified_current"
+    package["current_pointer"] = pointer
+    return package
 
 
 def _evidence_key(reference: dict) -> tuple:
@@ -179,6 +280,8 @@ def validate_draft(bundle_path: str | Path, draft_path: str | Path, *,
     bundle = read_package(bundle_path)
     draft = _load_json(Path(draft_path).expanduser().resolve())
     errors, stale_reasons = [], []
+    if bundle["authorization"].get("status") != "approved":
+        errors.append("bundle authorization is not approved for business use")
     if not isinstance(draft, dict) or draft.get("schema_version") != "1.0":
         raise ValueError("unsupported Draft schema")
     if draft.get("input_bundle_hash") != bundle["manifest_sha256"]:
@@ -259,6 +362,11 @@ def validate_draft(bundle_path: str | Path, draft_path: str | Path, *,
     current_bundle = None
     if current_bundle_path:
         current_bundle = read_package(current_bundle_path)
+        if current_bundle["authorization"].get("status") != "approved":
+            stale_reasons.append("current producer authorization is blocked or expired")
+        if (bundle["manifest"].get("rights_register_sha256")
+                != current_bundle["manifest"].get("rights_register_sha256")):
+            stale_reasons.append("source rights register fingerprint changed")
         if current_bundle["manifest"].get("store_id") != bundle["manifest"].get("store_id"):
             stale_reasons.append("current producer store identity differs from detached bundle")
         else:

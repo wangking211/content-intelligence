@@ -351,7 +351,7 @@ def test_research_cli_build_query_export_and_standard_library_reader(tmp_path, c
     import subprocess
     result = subprocess.run([sys.executable, "-I", str(example_path / "read_research_package.py"),
                              str(bundle_dir / "bundle_manifest.json")], check=True, capture_output=True, text=True)
-    assert json.loads(result.stdout)["current_status"] == "unverified_current"
+    assert json.loads(result.stdout)["current_status"] == "authorization_blocked"
     bundle_manifest_path = bundle_dir / "bundle_manifest.json"
     original_bundle = json.loads(bundle_manifest_path.read_text(encoding="utf-8"))
     compatible = {**original_bundle, "future_manifest_field": {"revision": "next"},
@@ -373,7 +373,9 @@ def test_research_cli_build_query_export_and_standard_library_reader(tmp_path, c
 
 def test_newsroom_validator_rejects_bad_refs_and_stales_approved_draft_on_revision(tmp_path):
     import sys
+    from datetime import datetime, timezone
     from pathlib import Path
+    import yaml
     from content_intelligence.research import export_research_bundle
     script_dir = Path(__file__).resolve().parents[1] / "examples" / "skills" / "newsroom" / "scripts"
     sys.path.insert(0, str(script_dir))
@@ -383,8 +385,20 @@ def test_newsroom_validator_rejects_bad_refs_and_stales_approved_draft_on_revisi
         sys.path.pop(0)
 
     config = _config(tmp_path)
+    config["rights_governance"] = {"mode": "strict", "register": "config/source-rights-register.yaml"}
+    config["datasets"][0]["sources"] = [{"id": "news-1", "url": "https://news-1.example.org/"}]
+    register_path = tmp_path / "config" / "source-rights-register.yaml"
+    register_path.parent.mkdir(parents=True)
+    register_path.write_text(yaml.safe_dump({"schema_version": "1.0", "sources": [{
+        "source_id": "news-1", "display_name": "Synthetic fixture", "canonical_homepage": "https://news-1.example.org",
+        "access_endpoint": "https://news-1.example.org", "access_method": "synthetic test fixture",
+        "owner_or_publisher": "Test fixture", "permission_basis": "Synthetic acceptance fixture only",
+        "allowed_operations": ["discover", "fetch_metadata", "store_metadata", "redistribute"],
+        "attribution_requirements": "Retain source URL", "retention_policy": "Test lifetime",
+        "rate_limit_policy": "No network access", "terms_reviewed_at": datetime.now(timezone.utc).isoformat(),
+        "approval_reference": "SYNTHETIC-ONLY", "enabled": True}]}), encoding="utf-8")
     store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
-    store.put("news", _item("news-1", "AI lab releases a research update"))
+    store.put("news", _item("news-1", "AI lab releases a research update", rights="permitted"))
     store.close()
     build_research(config, {"id": "newsroom", "dataset_ids": ["news"], "include_terms": ["AI"]})
     detached = export_research_bundle(config, "newsroom", tmp_path / "detached")
@@ -406,7 +420,7 @@ def test_newsroom_validator_rejects_bad_refs_and_stales_approved_draft_on_revisi
     draft["review"]["draft_hash"] = _hash_json({key: value for key, value in draft.items() if key != "review"})
     draft_path = tmp_path / "draft.json"
     draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
-    current_path = tmp_path / "data" / "research" / "newsroom" / "bundle_manifest.json"
+    current_path = Path(export_research_bundle(config, "newsroom", tmp_path / "current-1")["path"])
     assert validate_draft(detached_path, draft_path, current_bundle_path=current_path)["decision"] == "approved"
 
     edited_draft = {**draft, "claims": [{**draft["claims"][0], "text": "草稿内容已编辑但审批尚未更新。"}]}
@@ -419,12 +433,13 @@ def test_newsroom_validator_rejects_bad_refs_and_stales_approved_draft_on_revisi
     bad_draft_path.write_text(json.dumps(bad_draft), encoding="utf-8")
     assert validate_draft(detached_path, bad_draft_path, current_bundle_path=current_path)["decision"] == "blocked"
 
-    revised = _item("news-1", "AI lab releases a research update")
+    revised = _item("news-1", "AI lab releases a research update", rights="permitted")
     revised["metadata"]["summary"] = "new revision to invalidate review"
     store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
     store.put("news", revised)
     store.close()
     build_research(config, {"id": "newsroom", "dataset_ids": ["news"], "include_terms": ["AI"]})
+    current_path = Path(export_research_bundle(config, "newsroom", tmp_path / "current-2")["path"])
     result = validate_draft(detached_path, draft_path, current_bundle_path=current_path)
     assert result["decision"] == "stale" and not result["review_valid"]
 
@@ -433,6 +448,55 @@ def test_newsroom_validator_rejects_bad_refs_and_stales_approved_draft_on_revisi
     result = validate_draft(detached_path, draft_path, current_bundle_path=current_path,
                             consumer_state_path=state_path)
     assert result["decision"] == "stale" and any("resync" in reason for reason in result["stale_reasons"])
+
+
+def test_research_publication_pointer_blocks_after_rights_revocation(tmp_path):
+    from datetime import datetime, timezone
+    from pathlib import Path
+    import sys
+    import yaml
+    from content_intelligence.research import build_research, publish_research_bundle
+
+    config = _config(tmp_path)
+    config["rights_governance"] = {"mode": "strict", "register": "config/source-rights-register.yaml"}
+    config["datasets"][0]["sources"] = [{"id": "news-1", "url": "https://news-1.example.org/"}]
+    register_path = tmp_path / "config" / "source-rights-register.yaml"
+    register_path.parent.mkdir()
+    approved = {"schema_version": "1.0", "sources": [{
+        "source_id": "news-1", "display_name": "Synthetic fixture", "canonical_homepage": "https://news-1.example.org",
+        "access_endpoint": "https://news-1.example.org", "access_method": "synthetic test fixture",
+        "owner_or_publisher": "Test fixture", "permission_basis": "Synthetic acceptance fixture only",
+        "allowed_operations": ["discover", "fetch_metadata", "store_metadata", "redistribute"],
+        "attribution_requirements": "Retain source URL", "retention_policy": "Test lifetime",
+        "rate_limit_policy": "No network access", "terms_reviewed_at": datetime.now(timezone.utc).isoformat(),
+        "approval_reference": "SYNTHETIC-ONLY", "enabled": True}]}
+    register_path.write_text(yaml.safe_dump(approved), encoding="utf-8")
+    store = SQLiteStorage(tmp_path / "data" / "index.sqlite")
+    store.put("news", _item("news-1", "AI lab releases a research update", rights="permitted"))
+    store.close()
+    build_research(config, {"id": "newsroom", "dataset_ids": ["news"], "include_terms": ["AI"]})
+    root = tmp_path / "trusted-delivery"
+    pointer = publish_research_bundle(config, "newsroom", "news", root)
+    assert pointer["status"] == "approved"
+
+    script_dir = Path(__file__).resolve().parents[1] / "examples" / "skills" / "newsroom" / "scripts"
+    sys.path.insert(0, str(script_dir))
+    try:
+        from newsroom import read_current_package
+        package = read_current_package(root, "news", "newsroom")
+        assert package["current_status"] == "verified_current"
+    finally:
+        sys.path.pop(0)
+
+    register_path.write_text(yaml.safe_dump({"schema_version": "1.0", "sources": []}), encoding="utf-8")
+    blocked = publish_research_bundle(config, "newsroom", "news", root)
+    assert blocked["status"] == "blocked"
+    try:
+        read_current_package(root, "news", "newsroom")
+    except ValueError as exc:
+        assert "not approved" in str(exc)
+    else:
+        raise AssertionError("revoked rights must prevent reading an old approved publication")
 
 
 def test_file_snapshot_change_requires_full_reconciliation(tmp_path):

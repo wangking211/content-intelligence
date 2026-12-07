@@ -60,7 +60,7 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                 job["skipped"] += 1
                 job.setdefault("source_results", []).append({"source_id": source["id"], "status": "SKIPPED_DISABLED",
                     "attempted_at": source_started_at, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                    "latency_ms": 0, "rights_state": source.get("rights_status", "unknown")})
+                    "latency_ms": 0, "network_requests": 0, "rights_state": source.get("rights_status", "unknown")})
                 persist_job()
                 continue
             try:
@@ -176,6 +176,7 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                     "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                     "latency_ms": round((time.monotonic() - source_started) * 1000, 2),
                     "retry_after_seconds": source_retry_after_seconds,
+                    "network_requests": 1 if feed_result is not None else None,
                     "discovered": job["discovered"] - source_before["discovered"],
                     "inserted": job["inserted"] - source_before["inserted"],
                     "updated": job["updated"] - source_before["updated"],
@@ -210,7 +211,8 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                 job["error_codes"].append("RIGHTS_NOT_APPROVED")
                 job.setdefault("source_results", []).append({"source_id": source["id"], "status": "blocked", "error_code": "RIGHTS_NOT_APPROVED", "reason": str(exc),
                     "attempted_at": source_started_at, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                    "latency_ms": round((time.monotonic() - source_started) * 1000, 2), "rights_state": "blocked"})
+                    "latency_ms": round((time.monotonic() - source_started) * 1000, 2),
+                    "network_requests": 0, "rights_state": "blocked"})
                 persist_job()
     finally:
         store.close()

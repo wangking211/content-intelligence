@@ -50,11 +50,11 @@ def test_source_health_aggregates_only_retained_evidence_and_keeps_unknown_null(
                               "finished_at": "2026-12-07T10:00:00Z", "latency_ms": 60000, "discovered": 4,
                               "inserted": 2, "updated": 1, "unchanged": 1, "failed": 0,
                               "missing_published_at": 1, "duplicate_ratio": 0.25, "backlog": 0,
-                              "rights_state": "approved"}]},
+                              "network_requests": 1, "rights_state": "approved"}]},
         {"job_id": "two", "dataset": "news", "status": "partial", "finished_at": "2026-12-07T11:00:00Z",
          "source_results": [{"source_id": "feed", "status": "partial", "http_status": 429,
                               "attempted_at": "2026-12-07T10:59:00Z", "finished_at": "2026-12-07T11:00:00Z",
-                              "discovered": 2, "failed": 1}]},
+                              "discovered": 2, "failed": 1, "network_requests": 1}]},
         {"job_id": "old", "dataset": "news", "status": "succeeded", "finished_at": "2026-12-01T00:00:00Z",
          "source_results": [{"source_id": "feed", "status": "ok", "discovered": 100}]},
     ]
@@ -66,7 +66,11 @@ def test_source_health_aggregates_only_retained_evidence_and_keeps_unknown_null(
     assert (item["attempts"], item["success"], item["partial"], item["rate_limited"]) == (2, 1, 1, 1)
     assert (item["discovered"], item["inserted"], item["updated"], item["unchanged"]) == (6, 2, 1, 1)
     assert item["latency_ms"] == 60000
-    assert item["backlog"] is None and item["duplicate_ratio"] == 0.25
+    assert item["backlog"] is None and item["duplicate_ratio"] == pytest.approx(1 / 6, abs=0.0001)
+    assert item["network_requests"] == 2
+    assert result["coverage"] == {"job_files_available": 3, "job_files_scanned": 3, "scan_limit": 5000,
+                                  "truncated": False, "window_started_at": "2026-12-06T12:00:00Z",
+                                  "window_ended_at": "2026-12-07T12:00:00Z", "dataset_id": None}
 
 
 @pytest.mark.parametrize("kwargs", [{"window_hours": 0}, {"window_hours": 673}, {"limit": 0}, {"offset": -1}])
@@ -81,9 +85,10 @@ def test_source_health_filters_before_pagination_and_does_not_count_disabled_as_
     now = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
     fixtures = [
         {"job_id": "a", "dataset": "alpha", "status": "succeeded", "finished_at": "2026-12-07T11:00:00Z",
-         "source_results": [{"source_id": "feed-a", "status": "SKIPPED_DISABLED"}]},
+         "source_results": [{"source_id": "feed-a", "status": "SKIPPED_DISABLED", "network_requests": 0}]},
         {"job_id": "b", "dataset": "beta", "status": "succeeded", "finished_at": "2026-12-07T11:00:00Z",
-         "source_results": [{"source_id": "feed-b", "status": "blocked", "rights_state": "blocked"}]},
+         "source_results": [{"source_id": "feed-b", "status": "blocked", "network_requests": 0,
+                              "rights_state": "blocked"}]},
     ]
     for fixture in fixtures:
         (jobs / f"{fixture['job_id']}.json").write_text(json.dumps(fixture), encoding="utf-8")
@@ -91,8 +96,10 @@ def test_source_health_filters_before_pagination_and_does_not_count_disabled_as_
     assert result["total"] == 1
     assert result["items"][0]["attempts"] == 0
     assert result["items"][0]["skipped"] == 1
+    assert result["items"][0]["network_requests"] == 0
     blocked = source_health(jobs, dataset_id="beta", now=now)["items"][0]
     assert blocked["attempts"] == 1 and blocked["blocked"] == 1
+    assert blocked["network_requests"] == 0
 
 
 def test_source_health_api_filters_dataset_and_validates_bounds(tmp_path):

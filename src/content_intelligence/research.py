@@ -7,14 +7,18 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import yaml
+
 from content_intelligence.content_item import canonicalize_url
 from content_intelligence.config import resolve_data_root
+from content_intelligence.source_rights import RightsGateError, approved_source
 from content_intelligence.storage import StorageError, _SingleWriter, open_storage, stable_store_id
 
 _RULE_KEYS = {"id", "version", "dataset_ids", "include_terms", "exclude_terms", "source_types",
@@ -81,7 +85,14 @@ def _atomic_bytes(path: Path, body: bytes) -> None:
             stream.write(body)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        for attempt in range(5):
+            try:
+                os.replace(name, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -92,6 +103,10 @@ def _json_bytes(value: Any) -> bytes:
 
 def _hash(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _has_symlink_component(path: Path) -> bool:
+    return any(component.is_symlink() for component in (path, *path.parents))
 
 
 def _store_identity(root: Path) -> str:
@@ -144,6 +159,61 @@ def _bundle_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                           ("matches.jsonl", "events.json", "evidence.jsonl") if name in manifest["artifacts"]},
             "limitations": ["Detached bundle integrity does not establish current rights or membership.",
                             "Verify against the current producer generation before approving a draft."]}
+
+
+def _delivery_rights(config: dict[str, Any], dataset_id: str, source_ids: set[str],
+                     needs_body: bool, evidence_rights_statuses: set[str] | None = None) -> dict[str, Any]:
+    governance = config.get("rights_governance", {})
+    config_dir = Path(config.get("_config_dir", ".")).resolve()
+    register_path = Path(governance.get("register", "config/source-rights-register.yaml"))
+    if not register_path.is_absolute():
+        register_path = config_dir / register_path
+    try:
+        register_bytes = register_path.read_bytes()
+        register = yaml.safe_load(register_bytes)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return {"status": "blocked", "reason_code": "RIGHTS_REGISTER_UNAVAILABLE",
+                "valid_until": None, "rights_register_sha256": None, "sources": {}}
+    fingerprint = _hash(register_bytes)
+    if evidence_rights_statuses and evidence_rights_statuses != {"permitted"}:
+        return {"status": "blocked", "reason_code": "EVIDENCE_RIGHTS_UNKNOWN_OR_RESTRICTED",
+                "valid_until": None, "rights_register_sha256": fingerprint, "sources": {}}
+    if governance.get("mode", "compatibility") != "strict" or not source_ids:
+        return {"status": "unknown", "reason_code": "STRICT_SOURCE_APPROVAL_REQUIRED",
+                "valid_until": None, "rights_register_sha256": fingerprint, "sources": {}}
+    configured = {source.get("rights_source_id", source.get("id")): source
+                  for dataset in config.get("datasets", []) if dataset.get("id") == dataset_id
+                  for source in dataset.get("sources", [])}
+    source_records = {record.get("source_id"): record for record in register.get("sources", [])
+                      if isinstance(record, dict)} if isinstance(register, dict) else {}
+    approvals = {}
+    expiries = []
+    required = {"discover", "fetch_metadata", "store_metadata", "redistribute"}
+    if needs_body:
+        required.update({"fetch_body", "store_body", "quote"})
+    for source_id in sorted(source_ids):
+        source, record = configured.get(source_id), source_records.get(source_id)
+        if source is None or record is None:
+            return {"status": "blocked", "reason_code": "SOURCE_APPROVAL_MISSING",
+                    "valid_until": None, "rights_register_sha256": fingerprint, "sources": approvals}
+        try:
+            approved = approved_source(config, source)
+        except RightsGateError:
+            return {"status": "blocked", "reason_code": "SOURCE_APPROVAL_INVALID_OR_EXPIRED",
+                    "valid_until": None, "rights_register_sha256": fingerprint, "sources": approvals}
+        operations = sorted(set(approved.get("allowed_operations", []))) if approved else []
+        if approved is None or not required.issubset(operations):
+            return {"status": "blocked", "reason_code": "SOURCE_SCOPE_INSUFFICIENT",
+                    "valid_until": None, "rights_register_sha256": fingerprint, "sources": approvals}
+        reviewed = datetime.fromisoformat(approved["terms_reviewed_at"].replace("Z", "+00:00"))
+        max_age = int(governance.get("max_terms_age_days", 365))
+        expiries.append(reviewed + timedelta(days=max_age))
+        if approved.get("approval_expires_at"):
+            expiries.append(datetime.fromisoformat(approved["approval_expires_at"].replace("Z", "+00:00")))
+        approvals[source_id] = {"operations": operations, "approval_reference": approved.get("approval_reference")}
+    valid_until = min(expiries).astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z") if expiries else None
+    return {"status": "approved", "reason_code": None, "valid_until": valid_until,
+            "rights_register_sha256": fingerprint, "sources": approvals}
 
 
 def _date(value: Any) -> datetime | None:
@@ -698,13 +768,40 @@ def export_research(config: dict[str, Any], topic_id: str, output: str | Path, f
     return {"path": str(destination), "sha256": _hash(body), "size_bytes": len(body), "generation": manifest["generation"]}
 
 
-def export_research_bundle(config: dict[str, Any], topic_id: str, output_dir: str | Path) -> dict[str, Any]:
-    manifest, _, _ = read_research(config, topic_id)
+def export_research_bundle(config: dict[str, Any], topic_id: str, output_dir: str | Path,
+                          dataset_id: str | None = None) -> dict[str, Any]:
+    manifest, matches, _ = read_research(config, topic_id)
     source_dir = resolve_data_root(config) / "research" / topic_id
-    bundle_path = source_dir / "bundle_manifest.json"
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    verified = _verified_artifacts(source_dir, bundle)
-    destination = Path(output_dir).expanduser().resolve()
+    dataset_ids = manifest.get("dataset_ids")
+    if not isinstance(dataset_ids, list) or len(dataset_ids) != 1:
+        raise ResearchError("detached bundles require a ResearchBundle built for exactly one dataset")
+    scoped_dataset = dataset_ids[0]
+    if dataset_id is not None and dataset_id != scoped_dataset:
+        raise ResearchError("requested dataset does not match the complete ResearchBundle scope")
+    producer_manifest_path = source_dir / "manifest.json"
+    producer_manifest_bytes = producer_manifest_path.read_bytes()
+    producer_manifest = json.loads(producer_manifest_bytes)
+    verified = _verified_artifacts(source_dir, producer_manifest)
+    bundle = _bundle_manifest(producer_manifest)
+    source_ids = {item.get("source_id") for item in matches if isinstance(item.get("source_id"), str)}
+    delivery = _delivery_rights(config, scoped_dataset, source_ids,
+                                any(item.get("rights_scope") == "permitted_text" for item in matches),
+                                {item.get("rights_status") for item in matches})
+    bundle.update({"dataset_id": scoped_dataset, "dataset_ids": [scoped_dataset],
+                   "manifest_sha256": _hash(producer_manifest_bytes),
+                   "producer_manifest": {"relative_path": "producer_manifest.json",
+                                         "sha256": _hash(producer_manifest_bytes),
+                                         "size_bytes": len(producer_manifest_bytes)},
+                   "watermark": producer_manifest["input_watermark"],
+                   "rights_register_sha256": delivery["rights_register_sha256"],
+                   "source_scope": {"source_ids": sorted(source_ids), "approvals": delivery["sources"]},
+                   "authorization": {"status": delivery["status"], "reason_code": delivery["reason_code"],
+                                     "valid_until": delivery["valid_until"]},
+                   "dataset_scope": {"dataset_id": scoped_dataset, "complete": True,
+                                     "generation": producer_manifest["generation"]}})
+    destination = Path(output_dir).expanduser().absolute()
+    if _has_symlink_component(destination):
+        raise ResearchError("bundle destination must not contain symbolic links")
     if destination.exists():
         raise ResearchError("bundle destination already exists")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -715,11 +812,83 @@ def export_research_bundle(config: dict[str, Any], topic_id: str, output_dir: st
             if relative.is_absolute() or ".." in relative.parts:
                 raise ResearchError("bundle artifact path is invalid")
             _atomic_bytes(staging / relative, verified[name])
+        _atomic_bytes(staging / "producer_manifest.json", producer_manifest_bytes)
         _atomic_bytes(staging / "bundle_manifest.json", _json_bytes(bundle))
         os.replace(staging, destination)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     return {"path": str(destination / "bundle_manifest.json"), "generation": manifest["generation"],
-            "store_id": manifest["store_id"], "artifact_count": len(bundle["artifacts"])}
+            "store_id": manifest["store_id"], "dataset_id": scoped_dataset,
+            "manifest_sha256": bundle["manifest_sha256"], "watermark": bundle["watermark"],
+            "rights_register_sha256": bundle["rights_register_sha256"],
+            "authorization_status": delivery["status"], "valid_until": delivery["valid_until"],
+            "artifact_count": len(bundle["artifacts"])}
+
+
+def publish_research_bundle(config: dict[str, Any], topic_id: str, dataset_id: str,
+                            output_root: str | Path) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9_-]{0,62})", dataset_id):
+        raise ResearchError("invalid delivery dataset id")
+    manifest, matches, _ = read_research(config, topic_id)
+    if manifest.get("dataset_ids") != [dataset_id]:
+        raise ResearchError("publish requires a complete ResearchBundle built for exactly the requested dataset")
+    source_ids = {item.get("source_id") for item in matches if isinstance(item.get("source_id"), str)}
+    delivery = _delivery_rights(config, dataset_id, source_ids,
+                                any(item.get("rights_scope") == "permitted_text" for item in matches),
+                                {item.get("rights_status") for item in matches})
+    producer_manifest_path = resolve_data_root(config) / "research" / topic_id / "manifest.json"
+    producer_manifest_sha256 = _hash(producer_manifest_path.read_bytes())
+    root = Path(output_root).expanduser().absolute()
+    if _has_symlink_component(root):
+        raise ResearchError("delivery root must not be a symbolic link")
+    root.mkdir(parents=True, exist_ok=True)
+    dataset_root = root / dataset_id
+    if dataset_root.is_symlink():
+        raise ResearchError("delivery dataset directory must not be a symbolic link")
+    dataset_root.mkdir(exist_ok=True)
+    scoped_root = dataset_root / topic_id
+    if scoped_root.is_symlink():
+        raise ResearchError("delivery scope directory must not be a symbolic link")
+    scoped_root.mkdir(parents=True, exist_ok=True)
+    pointer_path = scoped_root / "current.json"
+    if pointer_path.is_symlink():
+        raise ResearchError("delivery pointer must not be a symbolic link")
+    checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    if delivery["status"] != "approved":
+        pointer = {"schema_version": "1.0", "dataset_id": dataset_id, "topic_id": topic_id,
+                   "status": "blocked", "reason_code": delivery["reason_code"],
+                   "generation": manifest["generation"], "manifest_sha256": producer_manifest_sha256,
+                   "rights_register_sha256": delivery["rights_register_sha256"],
+                   "valid_until": delivery["valid_until"], "checked_at": checked_at}
+        _atomic_bytes(pointer_path, _json_bytes(pointer))
+        return pointer
+    publication_id = _hash((producer_manifest_sha256 + str(delivery["rights_register_sha256"])).encode())[:24]
+    package_dir = scoped_root / "publications" / publication_id
+    if (scoped_root / "publications").is_symlink():
+        raise ResearchError("publication directory must not be a symbolic link")
+    package_dir.parent.mkdir(parents=True, exist_ok=True)
+    if package_dir.is_symlink() or package_dir.parent.is_symlink():
+        raise ResearchError("publication directory must not be a symbolic link")
+    if not package_dir.exists():
+        export_research_bundle(config, topic_id, package_dir, dataset_id=dataset_id)
+    bundle_manifest_path = package_dir / "bundle_manifest.json"
+    try:
+        bundle = json.loads(bundle_manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ResearchError("published bundle is missing or corrupt") from exc
+    if (bundle.get("manifest_sha256") != producer_manifest_sha256
+            or bundle.get("rights_register_sha256") != delivery["rights_register_sha256"]
+            or bundle.get("authorization", {}).get("status") != "approved"):
+        raise ResearchError("existing immutable publication does not match current source and rights evidence")
+    pointer = {"schema_version": "1.0", "dataset_id": dataset_id, "topic_id": topic_id,
+               "status": "approved", "publication_id": publication_id,
+               "bundle_relative_path": f"publications/{publication_id}/bundle_manifest.json",
+               "bundle_manifest_sha256": _hash(bundle_manifest_path.read_bytes()),
+               "manifest_sha256": producer_manifest_sha256, "store_id": manifest["store_id"],
+               "generation": manifest["generation"], "watermark": manifest["input_watermark"],
+               "rights_register_sha256": delivery["rights_register_sha256"],
+               "valid_until": delivery["valid_until"], "checked_at": checked_at}
+    _atomic_bytes(pointer_path, _json_bytes(pointer))
+    return pointer
 
