@@ -8,7 +8,7 @@ Implementation is based on `f427b0f30592e41b68e9c37c72ebcf5b8cbe955a`. This chan
 
 | Gate | Status | Evidence and limits |
 |---|---|---|
-| A01 Windows recovery and CI matrix | PARTIAL | Inspected failed run [47736881118](https://github.com/wangking211/content-intelligence/actions/runs/47736881118), job `146358884172`. The fixture's third-feed gate is now released as soon as replay enters. Repetition also exposed the runtime root cause: Windows transiently rejects `os.replace` when a concurrent reader holds a JSON file handle, which previously surfaced as `PermissionError` / `RUN_FAILED`. The existing atomic JSON writer now retries that Windows-specific transient error up to 8 times with bounded backoff; other errors still fail immediately. The recovery test passed **20/20** consecutive local iterations (182.4 s). Hosted matrix is pending. |
+| A01 Windows recovery and CI matrix | PASS | Inspected failed run [47736881118](https://github.com/wangking211/content-intelligence/actions/runs/47736881118), job `146358884172`. The fixture's third-feed gate is now released as soon as replay enters. Repetition exposed the runtime root cause: Windows transiently rejects `os.replace` when a concurrent reader holds a JSON file handle, previously surfacing as `PermissionError` / `RUN_FAILED`. The existing atomic JSON writer now retries that Windows-specific transient error up to 8 times with bounded backoff; other errors still fail immediately. Recovery passed **20/20** consecutive local iterations (182.4 s). Hosted matrix [47744310516](https://github.com/wangking211/content-intelligence/actions/runs/47744310516) passed all four Linux/Windows × Python 3.11/3.12 jobs, including pytest and wheel smoke tests, on implementation commit `01954c1dc24d4c63c43c5291cb620cb8a8056cd5`. |
 | A02 Source catalog | PARTIAL | 26 versioned templates exist. Two fixed endpoints are verified: [arXiv cs.AI RSS](https://rss.arxiv.org/rss/cs.AI), documented at [arXiv RSS help](https://info.arxiv.org/help/rss.html), and the [Hacker News RSS view](https://news.ycombinator.com/?feed=rss2). Twenty-four templates are configure-first candidates without a fixed endpoint. They remain inert. The 8-verified-endpoint acceptance is not met. Documentation links are provided as discovery starting points; they are not asserted to validate every endpoint or grant rights. |
 | A03 Inert by default | PASS | Catalog templates retain unknown rights and are not enabled source configurations. Test asserts the 26-entry catalog is versioned and does not mark unconfigured entries verified. |
 | A04 Rights and expiry | PARTIAL | The source test/probe checks the strict rights register before provider construction; collection retains its rights gate. Existing rights tests cover expiration and scope checks. The register documentation now explains allowed operations and warns that redirects, pagination, candidate URLs and external tools must remain disabled unless bounded. No publisher authorization is present; no live access is allowed. |
@@ -22,7 +22,7 @@ Implementation is based on `f427b0f30592e41b68e9c37c72ebcf5b8cbe955a`. This chan
 | A12 10k/50k/100k performance | NOT RUN | Existing Data Hub smoke results are not extrapolated to these source-operation sizes. |
 | A13 Independent host | BLOCKED | No independent clean host was available in this run. |
 | A14 Browser and service lifecycle | PARTIAL | Source health UI is keyboard-operable through native controls and includes live status messaging; JS syntax and API behavior are tested locally. No browser-driven XSS audit or OS service lifecycle run is claimed. |
-| A15 Package and hashes | PASS (local) | Built wheel installs successfully in base and Web-extra environments. Final Web-capable wheel SHA-256 is `ce7e345c17ecb1db5b9ced937e9f59e54b9c724c7378786100d0a940ada7716a`. Commit SHA is recorded after commit. |
+| A15 Package and hashes | PASS | Built wheel installs successfully in base and Web-extra environments. Final Web-capable wheel SHA-256 is `ce7e345c17ecb1db5b9ced937e9f59e54b9c724c7378786100d0a940ada7716a`. Implementation commit: `01954c1dc24d4c63c43c5291cb620cb8a8056cd5`. |
 
 ## Local verification
 
@@ -37,7 +37,7 @@ Implementation is based on `f427b0f30592e41b68e9c37c72ebcf5b8cbe955a`. This chan
 - `python -m pip wheel --no-deps . -w .tmp-wheel-012` — passed; final Web-capable wheel SHA-256 `ce7e345c17ecb1db5b9ced937e9f59e54b9c724c7378786100d0a940ada7716a`.
 - `python scripts/verify_package_install.py .tmp-wheel-012` — base and Web wheel installs passed.
 - `git diff --check` — passed.
-- Hosted Actions matrix will be recorded after push.
+- Hosted [Actions run 47744310516](https://github.com/wangking211/content-intelligence/actions/runs/47744310516) for implementation commit `01954c1dc24d4c63c43c5291cb620cb8a8056cd5` — all four matrix jobs passed.
 
 ## Changes
 
