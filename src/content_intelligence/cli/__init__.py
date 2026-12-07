@@ -72,10 +72,12 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--format", choices=("jsonl", "markdown", "sqlite"), required=True)
             command.add_argument("--history", action="store_true")
             command.add_argument("--force", action="store_true", help="publish a new export generation even when inputs are unchanged")
-    serve = sub.add_parser("serve", help="start the optional local Web workbench")
+    serve = sub.add_parser("serve", help="start the optional loopback Web workbench")
     serve.add_argument("--config", default="config.yaml")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--allow-host", action="append", default=[], help="exact Host allowed behind an authenticated reverse proxy; may be repeated")
+    serve.add_argument("--secure-cookies", action="store_true", help="mark the CSRF cookie Secure when TLS terminates at a trusted reverse proxy")
     snapshot = sub.add_parser("snapshot")
     snapshot.add_argument("--config", default="config.yaml")
     snapshot.add_argument("--output", required=True)
@@ -395,7 +397,8 @@ def _run_action(args) -> int:
                 from content_intelligence.web import create_app
             except ImportError as exc:
                 raise ConfigError("install the optional web extra: pip install content-intelligence[web]") from exc
-            uvicorn.run(create_app(args.config), host=args.host, port=args.port, access_log=False)
+            uvicorn.run(create_app(args.config, allowed_hosts=args.allow_host, secure_cookies=args.secure_cookies),
+                        host=args.host, port=args.port, access_log=False)
             return 0
         if args.command == "snapshot":
             live_db = resolve_data_root(config) / config["storage"].get("sqlite", "index.sqlite")

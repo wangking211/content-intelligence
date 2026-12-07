@@ -56,4 +56,15 @@ ReadWritePaths=/var/lib/content-intelligence
 WantedBy=multi-user.target
 ```
 
-Run the optional Web process under the same operator account, bound to loopback. Remote access is outside this release; do not expose the workbench through an unauthenticated proxy.
+Run the optional Web process under the same operator account, bound to loopback. Remote access is outside the default release; do not expose the workbench through an unauthenticated proxy.
+
+### Authenticated reverse proxy (explicit deployment mode)
+
+When a deployment has an approved authentication layer at its reverse proxy, the service can accept one or more exact public Host names while the application listener remains loopback-only. The proxy must authenticate every path before forwarding, preserve the browser's Host and Origin unchanged, use TLS, and reach the loopback listener only through a same-host proxy. Enable Secure on the CSRF cookie for TLS termination:
+
+```text
+ci serve --config /etc/content-intelligence/config.yaml --host 127.0.0.1 --port 8765 \
+  --allow-host content.mizhike.com --secure-cookies
+```
+
+`--allow-host` is an exact host allowlist, not authentication. It must only be used with an authenticated proxy and a loopback bind. Do not bind Uvicorn to a private or public interface to make the proxy reachable. Keep the collection runner as a separate service under the same restricted operator account.

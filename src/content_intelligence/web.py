@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -27,12 +28,25 @@ MAX_DOWNLOAD = 25_000_000
 _STATIC = Path(__file__).with_name("web_static")
 
 
-def create_app(config_path: str | Path) -> FastAPI:
+def create_app(
+    config_path: str | Path,
+    *,
+    allowed_hosts: tuple[str, ...] | list[str] | None = None,
+    secure_cookies: bool = False,
+) -> FastAPI:
     config_file = Path(config_path).expanduser().resolve()
     config = load_config(config_file)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     csrf_secret = secrets.token_bytes(32)
     app.state.config_path = config_file
+    host_allowlist = {"localhost", "127.0.0.1", "::1"}
+    for entry in allowed_hosts or ():
+        value = str(entry).strip().lower().rstrip(".")
+        if value not in host_allowlist and not re.fullmatch(
+            r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", value
+        ):
+            raise ValueError("allowed_hosts must contain exact DNS hostnames")
+        host_allowlist.add(value)
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
@@ -61,7 +75,7 @@ def create_app(config_path: str | Path) -> FastAPI:
             _ = host_parts.port
         except ValueError:
             hostname = ""
-        if hostname not in {"localhost", "127.0.0.1", "::1"}:
+        if hostname not in host_allowlist:
             return JSONResponse({"error": {"code": "INVALID_HOST", "message": "Host is not allowed"}, "request_id": request.state.request_id}, status_code=400)
         if int(request.headers.get("content-length", "0") or 0) > MAX_BODY:
             return JSONResponse({"error": {"code": "BODY_TOO_LARGE", "message": "Request body exceeds limit"}, "request_id": request.state.request_id}, status_code=413)
@@ -92,7 +106,7 @@ def create_app(config_path: str | Path) -> FastAPI:
     @app.get("/api/v1/csrf")
     def csrf(response: Response):
         token = hmac.new(csrf_secret, secrets.token_bytes(24), hashlib.sha256).hexdigest()
-        response.set_cookie("ci_csrf", token, httponly=False, samesite="strict", secure=False, path="/")
+        response.set_cookie("ci_csrf", token, httponly=False, samesite="strict", secure=secure_cookies, path="/")
         return {"token": token}
 
     def cfg():

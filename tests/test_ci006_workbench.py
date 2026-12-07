@@ -102,3 +102,25 @@ def test_local_web_requires_loopback_host_and_csrf_and_saves_with_etag(tmp_path)
     assert saved["datasets"][0]["x-owner-note"] == "keep"
     assert saved["datasets"][0]["sources"][0]["x-source-note"] == "retain"
     assert saved["datasets"][0]["sources"][0]["x-api_key"] == "must-not-render"
+
+
+def test_web_authenticated_proxy_mode_uses_exact_host_and_secure_csrf_cookie(tmp_path):
+    import pytest
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    import yaml
+    from content_intelligence.web import create_app
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({"schema_version": "1.0",
+        "storage": {"mode": "file", "root": "data"}, "providers": {},
+        "datasets": [{"id": "news", "sources": []}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="exact DNS hostnames"):
+        create_app(config_path, allowed_hosts=["*"])
+    client = TestClient(create_app(config_path, allowed_hosts=["content.mizhike.com"], secure_cookies=True),
+                        base_url="https://content.mizhike.com")
+    response = client.get("/api/v1/csrf")
+    assert response.status_code == 200
+    assert "secure" in response.headers["set-cookie"].lower()
+    assert client.get("/", headers={"Host": "content.mizhike.com"}).status_code == 200
+    assert client.get("/", headers={"Host": "other.mizhike.com"}).status_code == 400
