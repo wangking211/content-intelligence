@@ -21,7 +21,7 @@ from content_intelligence.services import (RetryCooldown, config_etag, enqueue_c
     jobs_page as query_jobs_page, list_exports, overview, providers, query_items, retry_job, save_config)
 from content_intelligence.source_catalog import CatalogError, add_templates, catalog_view
 from content_intelligence.source_health import source_health as summarize_source_health
-from content_intelligence.storage import open_storage
+from content_intelligence.storage import open_configured_storage
 
 MAX_BODY = 256_000
 MAX_DOWNLOAD = 25_000_000
@@ -468,4 +468,4 @@ def _redact(value):
 
 def _store(config):
     root = resolve_data_root(config)
-    return open_storage(config["storage"]["mode"], root, root / config["storage"].get("sqlite", "index.sqlite"), read_only=True)
+    return open_configured_storage(config, root, read_only=True)

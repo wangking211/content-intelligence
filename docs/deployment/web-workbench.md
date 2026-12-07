@@ -68,3 +68,9 @@ ci serve --config /etc/content-intelligence/config.yaml --host 127.0.0.1 --port 
 ```
 
 `--allow-host` is an exact host allowlist, not authentication. It must only be used with an authenticated proxy and a loopback bind. Do not bind Uvicorn to a private or public interface to make the proxy reachable. Keep the collection runner as a separate service under the same restricted operator account.
+
+### PostgreSQL storage
+
+PostgreSQL is an optional storage backend for deployments that need a shared database. Install `content-intelligence[postgres,web]`, set `storage.mode: postgres`, and set `storage.dsn_env` to the name of an environment variable that contains the DSN. Do not put a DSN or password in YAML. The application creates only its own `items`, `dataset_items`, `checkpoints`, `change_outbox`, `content_assets`, and `schema_migrations` tables and the two read-only compatibility views in the dedicated database. Run the app as a database role limited to that database; do not reuse a platform or administrator role.
+
+Use PostgreSQL-native backups (`pg_dump` plus a restore drill) for this mode. The local `ci backup` archive protects the configured data root and is not a PostgreSQL database backup. Keep the database backup schedule, retention, and restore evidence with the deployment operations record. PostgreSQL assets remain capped at 1 MiB each, matching SQLite; larger assets require Hybrid/File mode and local object files.

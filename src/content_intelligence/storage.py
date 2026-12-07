@@ -413,6 +413,8 @@ class FileStorage:
 
 
 class SQLiteStorage:
+    json_type_expression = "json_extract(i.payload,'$.type')"
+
     def __init__(self, path: str | Path, read_only: bool = False,
                  max_asset_bytes: int = 1_048_576, external_asset_root: str | Path | None = None):
         self.path = Path(path).resolve()
@@ -680,7 +682,7 @@ class SQLiteStorage:
         _validate_dataset_id(dataset)
         if limit <= 0:
             raise ValueError("limit must be positive")
-        filter_type = " AND json_extract(i.payload,'$.type')=?" if item_type else ""
+        filter_type = f" AND {self.json_type_expression}=?" if item_type else ""
         params = (dataset, item_type, limit) if item_type else (dataset, limit)
         latest_filter = "" if history else "AND i.revision=(SELECT MAX(j.revision) FROM items j WHERE j.identity=i.identity)"
         rows = self.db.execute(f"""SELECT i.payload,i.last_seen FROM dataset_items d JOIN items i ON i.identity=d.identity
@@ -689,7 +691,7 @@ class SQLiteStorage:
 
     def count(self, dataset: str, item_type: str | None = None, history: bool = False) -> int:
         _validate_dataset_id(dataset)
-        filter_type = " AND json_extract(i.payload,'$.type')=?" if item_type else ""
+        filter_type = f" AND {self.json_type_expression}=?" if item_type else ""
         params = (dataset, item_type) if item_type else (dataset,)
         latest_filter = "" if history else "AND i.revision=(SELECT MAX(j.revision) FROM items j WHERE j.identity=i.identity)"
         return int(self.db.execute(f"SELECT COUNT(*) FROM dataset_items d JOIN items i ON i.identity=d.identity WHERE d.dataset=? {latest_filter} {filter_type}", params).fetchone()[0])
@@ -721,6 +723,107 @@ class SQLiteStorage:
                 self._lock.close()
         except Exception:
             pass
+
+
+class _PostgresRow(tuple):
+    """Tuple-compatible row that also supports the SQLite mapping access pattern."""
+    def __new__(cls, values, names):
+        value = super().__new__(cls, values)
+        value._names = names
+        return value
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            key = self._names.index(key)
+        return super().__getitem__(key)
+
+
+class _PostgresConnection:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, params=()):
+        import re
+        ignored_insert = bool(re.match(r"\s*INSERT\s+OR\s+IGNORE\s+INTO\b", sql, re.I))
+        if ignored_insert:
+            sql = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", sql, count=1, flags=re.I)
+            sql = sql.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        sql = sql.replace("?", "%s")
+        return self.connection.execute(sql, params)
+
+    def executemany(self, sql, params):
+        sql = sql.replace("?", "%s")
+        return self.connection.cursor().executemany(sql, params)
+
+    def __enter__(self):
+        transaction = self.connection.transaction()
+        transaction.__enter__()
+        self._transactions = getattr(self, "_transactions", [])
+        self._transactions.append(transaction)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        transaction = self._transactions.pop()
+        return transaction.__exit__(exc_type, exc, tb)
+
+    def close(self):
+        self.connection.close()
+
+
+class PostgresStorage(SQLiteStorage):
+    """PostgreSQL-backed equivalent of SQLiteStorage, using the same ContentItem schema."""
+    json_type_expression = "i.payload::jsonb ->> 'type'"
+
+    def __init__(self, dsn: str, read_only: bool = False,
+                 max_asset_bytes: int = 1_048_576, external_asset_root: str | Path | None = None):
+        try:
+            import psycopg
+        except ImportError as exc:
+            raise StorageError("PostgreSQL storage requires the optional 'postgres' extra") from exc
+        self.read_only = read_only
+        self.max_asset_bytes = min(max_asset_bytes, 1_048_576)
+        self.external_asset_root = Path(external_asset_root).resolve() if external_asset_root else None
+        self._lock = None
+        self._mutex = threading.Lock()
+
+        def row_factory(cursor):
+            names = [column.name for column in cursor.description] if cursor.description else []
+            return lambda values: _PostgresRow(values, names)
+
+        try:
+            connection = psycopg.connect(dsn, row_factory=row_factory)
+            self.db = _PostgresConnection(connection)
+            if read_only:
+                self.db.execute("SET default_transaction_read_only = on")
+                connection.commit()
+            else:
+                self._initialize_schema()
+        except Exception as exc:
+            if hasattr(self, "db"):
+                self.db.close()
+            if isinstance(exc, StorageError):
+                raise
+            raise StorageError("cannot initialize PostgreSQL storage") from exc
+
+    def _initialize_schema(self):
+        statements = [
+            "CREATE TABLE IF NOT EXISTS items (identity TEXT NOT NULL, revision INTEGER NOT NULL, content_hash TEXT NOT NULL, payload TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, last_seen TEXT, PRIMARY KEY(identity,revision))",
+            "CREATE TABLE IF NOT EXISTS dataset_items (dataset TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(dataset,identity))",
+            "CREATE TABLE IF NOT EXISTS checkpoints (source_id TEXT PRIMARY KEY, cursor TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS change_outbox (sequence BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, identity TEXT NOT NULL, revision INTEGER NOT NULL, operation TEXT NOT NULL DEFAULT 'upsert', schema_version TEXT NOT NULL DEFAULT '1.0', event_id TEXT, event_type TEXT, occurred_at TEXT, entity_type TEXT NOT NULL DEFAULT 'content', entity_id TEXT, dataset_id TEXT, payload_json TEXT)",
+            "CREATE TABLE IF NOT EXISTS content_assets (identity TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, mime TEXT NOT NULL, sha256 TEXT NOT NULL, size_bytes BIGINT NOT NULL, rights_status TEXT NOT NULL, content BYTEA NOT NULL, PRIMARY KEY(identity,revision,path))",
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE OR REPLACE VIEW v_content_assets_v1 AS SELECT identity AS id, revision, path, mime, sha256, size_bytes, rights_status, content FROM content_assets",
+            "CREATE OR REPLACE VIEW v_content_items_v1 AS SELECT i.identity AS id, i.revision, i.payload::jsonb ->> 'type' AS type, i.payload::jsonb ->> 'title' AS title, i.payload::jsonb #>> '{source,url}' AS source_url, i.payload::jsonb #>> '{source,published_at}' AS published_at, i.payload::jsonb ->> 'fetched_at' AS fetched_at, i.payload::jsonb #>> '{rights,status}' AS rights, i.payload::jsonb ->> 'status' AS status FROM items i WHERE i.revision=(SELECT MAX(j.revision) FROM items j WHERE j.identity=i.identity)",
+        ]
+        with self.db:
+            for statement in statements:
+                self.db.execute(statement)
+            for version in (1, 2, 3):
+                self.db.execute("INSERT INTO schema_migrations(version) VALUES(?) ON CONFLICT DO NOTHING", (version,))
+
+    def close(self):
+        self.db.close()
 
 
 class HybridStorage:
@@ -860,7 +963,8 @@ class HybridStorage:
 
 
 def open_storage(mode: str, root: str | Path, sqlite_path: str | Path | None = None,
-                 read_only: bool = False, max_asset_bytes: int = MAX_FILE_ASSET_BYTES) -> Storage:
+                 read_only: bool = False, max_asset_bytes: int = MAX_FILE_ASSET_BYTES,
+                 postgres_dsn: str | None = None) -> Storage:
     if mode == "file":
         return FileStorage(root, read_only=read_only, max_asset_bytes=max_asset_bytes)
     if mode == "sqlite":
@@ -868,7 +972,25 @@ def open_storage(mode: str, root: str | Path, sqlite_path: str | Path | None = N
                              max_asset_bytes=min(max_asset_bytes, 1_048_576))
     if mode == "hybrid":
         return HybridStorage(root, sqlite_path, read_only=read_only, max_asset_bytes=max_asset_bytes)
+    if mode == "postgres":
+        if not postgres_dsn:
+            raise StorageError("PostgreSQL storage requires a DSN from the configured environment variable")
+        return PostgresStorage(postgres_dsn, read_only=read_only, max_asset_bytes=min(max_asset_bytes, 1_048_576))
     raise ValueError(f"unsupported storage mode: {mode}")
+
+
+def open_configured_storage(config: dict[str, Any], root: str | Path, *, read_only: bool = False,
+                            max_asset_bytes: int | None = None) -> Storage:
+    import os
+    settings = config["storage"]
+    dsn = None
+    if settings["mode"] == "postgres":
+        dsn_env = settings["dsn_env"]
+        dsn = os.environ.get(dsn_env)
+    return open_storage(settings["mode"], root, Path(root) / settings.get("sqlite", "index.sqlite"),
+                        read_only=read_only,
+                        max_asset_bytes=max_asset_bytes if max_asset_bytes is not None else settings.get("max_asset_bytes", MAX_FILE_ASSET_BYTES),
+                        postgres_dsn=dsn)
 
 
 def _atomic_json(path: Path, value: Any) -> None:

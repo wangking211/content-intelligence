@@ -19,7 +19,7 @@ import yaml
 from content_intelligence.content_item import canonicalize_url
 from content_intelligence.config import resolve_data_root
 from content_intelligence.source_rights import RightsGateError, approved_source
-from content_intelligence.storage import StorageError, _SingleWriter, open_storage, stable_store_id
+from content_intelligence.storage import StorageError, _SingleWriter, open_configured_storage, stable_store_id
 
 _RULE_KEYS = {"id", "version", "dataset_ids", "include_terms", "exclude_terms", "source_types",
               "language", "time_window_days", "enabled"}
@@ -587,8 +587,7 @@ def build_research(config: dict[str, Any], rule: dict[str, Any], dataset_ids: li
     catalog_generation = None
     if config["storage"]["mode"] == "file" and catalog_path.is_file():
         catalog_generation = json.loads(catalog_path.read_text(encoding="utf-8")).get("generation")
-    store = open_storage(config["storage"]["mode"], root, root / config["storage"].get("sqlite", "index.sqlite"),
-                         read_only=True, max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+    store = open_configured_storage(config, root, read_only=True)
     try:
         raw_db = getattr(store, "db", None) or getattr(getattr(store, "index", None), "db", None)
         if raw_db is not None:
@@ -713,8 +712,7 @@ def read_research(config: dict[str, Any], topic_id: str, dataset_id: str | None 
     events = json.loads(decoded.get("events.json", b"{}")).get("events", [])
     if not refresh:
         root = resolve_data_root(config)
-        store = open_storage(config["storage"]["mode"], root, root / config["storage"].get("sqlite", "index.sqlite"),
-                             read_only=True, max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+        store = open_configured_storage(config, root, read_only=True)
         try:
             allowed = set()
             for match in matches:

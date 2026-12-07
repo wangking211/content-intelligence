@@ -17,7 +17,7 @@ from content_intelligence.config import ConfigError, resolve_data_root
 from content_intelligence.content_item import normalize_utc_timestamp, validate_content_item
 from content_intelligence.optional_providers import ProviderRegistry
 from content_intelligence.sources import Candidate, CollectionError, _retry_after_seconds
-from content_intelligence.storage import StorageError, open_storage
+from content_intelligence.storage import StorageError, open_configured_storage
 from content_intelligence.source_rights import RightsGateError, approved_source
 
 
@@ -38,9 +38,7 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
     source_count_limit = policy.get("max_candidates_per_source", 500)
     total_budget = policy.get("max_collection_seconds", 300)
     root = resolve_data_root(config)
-    store = open_storage(config["storage"]["mode"], root,
-                         root / config["storage"].get("sqlite", "index.sqlite"),
-                         max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+    store = open_configured_storage(config, root)
     job_path = root / "jobs" / f"{job['job_id']}.json"
     def persist_job():
         _atomic_write(job_path, json.dumps(job, ensure_ascii=False, indent=2) + "\n")

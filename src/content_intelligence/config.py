@@ -40,13 +40,20 @@ def validate_config(data: dict[str, Any]) -> None:
     if data.get("schema_version") != "1.0":
         raise ConfigError("schema_version must be '1.0'")
     storage = data.get("storage")
-    if not isinstance(storage, dict) or storage.get("mode") not in {"file", "sqlite", "hybrid"}:
-        raise ConfigError("storage.mode must be file, sqlite, or hybrid")
+    if not isinstance(storage, dict) or storage.get("mode") not in {"file", "sqlite", "hybrid", "postgres"}:
+        raise ConfigError("storage.mode must be file, sqlite, hybrid, or postgres")
     if not isinstance(storage.get("root"), str) or not storage["root"].strip():
         raise ConfigError("storage.root must be a non-empty path")
     _positive_int(storage.get("max_asset_bytes", 25_000_000), "storage.max_asset_bytes")
     if storage.get("max_asset_bytes", 25_000_000) > 25_000_000:
         raise ConfigError("storage.max_asset_bytes cannot exceed the 25 MB hard limit")
+    if storage.get("mode") == "postgres":
+        dsn_env = storage.get("dsn_env", "CONTENT_INTELLIGENCE_DATABASE_URL")
+        if not isinstance(dsn_env, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", dsn_env):
+            raise ConfigError("storage.dsn_env must name an environment variable, never contain a DSN")
+        storage["dsn_env"] = dsn_env
+    elif "dsn_env" in storage:
+        raise ConfigError("storage.dsn_env is only valid when storage.mode is postgres")
     providers = data.get("providers", {})
     if not isinstance(providers, dict):
         raise ConfigError("providers must be a mapping")

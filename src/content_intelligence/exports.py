@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from content_intelligence.config import resolve_data_root
-from content_intelligence.storage import StorageError, _SingleWriter, open_storage, stable_store_id
+from content_intelligence.storage import StorageError, _SingleWriter, open_configured_storage, stable_store_id
 
 _EXPORT_FORMATS = ("jsonl", "markdown", "sqlite")
 _SENSITIVE_KEY_FRAGMENTS = ("password", "secret", "credential", "token", "authorization", "cookie", "api_key", "access_key", "private_key")
@@ -282,9 +282,7 @@ def publish_change_segment(config: dict[str, Any], after_sequence: int = 0,
     try:
         if config["storage"]["mode"] == "file":
             raise ValueError("File storage has immutable snapshots and does not support CDC")
-        store = open_storage(config["storage"]["mode"], root,
-                             root / config["storage"].get("sqlite", "index.sqlite"), read_only=True,
-                             max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+        store = open_configured_storage(config, root, read_only=True)
         try:
             raw_db = getattr(store, "db", None) or getattr(getattr(store, "index", None), "db", None)
             if raw_db is not None:
@@ -405,9 +403,7 @@ def _publish_dataset_exports_locked(config: dict[str, Any], dataset_id: str,
             or any(fmt not in _EXPORT_FORMATS for fmt in formats) or len(set(formats)) != len(formats)):
         raise ValueError("formats must be a non-empty list of distinct jsonl, markdown, sqlite values")
     root = resolve_data_root(config)
-    store = open_storage(config["storage"]["mode"], root,
-                         root / config["storage"].get("sqlite", "index.sqlite"), read_only=True,
-                         max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+    store = open_configured_storage(config, root, read_only=True)
     try:
         store_id = stable_store_id(root)
         raw_db = getattr(store, "db", None) or getattr(getattr(store, "index", None), "db", None)

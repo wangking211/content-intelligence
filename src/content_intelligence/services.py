@@ -15,7 +15,7 @@ import yaml
 from content_intelligence.config import ConfigError, load_config, resolve_data_root, validate_config
 from content_intelligence.exports import publish_dataset_exports
 from content_intelligence.runner import list_jobs, recent_jobs, schedule_status
-from content_intelligence.storage import StorageError, _SingleWriter, open_storage
+from content_intelligence.storage import StorageError, _SingleWriter, open_configured_storage
 
 
 def query_items(config: dict[str, Any], dataset: str, *, limit: int = 50, offset: int = 0,
@@ -336,9 +336,7 @@ def providers(config: dict[str, Any]) -> dict[str, str]:
 
 def _open(config):
     root = resolve_data_root(config)
-    return open_storage(config["storage"]["mode"], root,
-                        root / config["storage"].get("sqlite", "index.sqlite"), read_only=True,
-                        max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+    return open_configured_storage(config, root, read_only=True)
 
 
 def _read_json(path: Path, fallback):

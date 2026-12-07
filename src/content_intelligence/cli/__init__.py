@@ -22,7 +22,7 @@ from content_intelligence.config import ConfigError, load_config, resolve_data_r
 from content_intelligence.collection import collect_dataset
 from content_intelligence.optional_providers import ProviderRegistry
 from content_intelligence.sources import CollectionError
-from content_intelligence.storage import StorageError, _SingleWriter, open_storage
+from content_intelligence.storage import StorageError, _SingleWriter, open_configured_storage
 from content_intelligence.runner import list_jobs, run_forever, run_once, schedule_status
 
 
@@ -175,9 +175,7 @@ def _init(config_path: str) -> int:
 
 def _storage(config, read_only=False):
     root = resolve_data_root(config)
-    sqlite_path = root / config["storage"].get("sqlite", "index.sqlite")
-    return open_storage(config["storage"]["mode"], root, sqlite_path, read_only=read_only,
-                        max_asset_bytes=config["storage"].get("max_asset_bytes", 25_000_000))
+    return open_configured_storage(config, root, read_only=read_only)
 
 
 def _doctor(config_path: str, as_json: bool, probe: bool = False) -> int:
