@@ -15,6 +15,17 @@ from content_intelligence.config import resolve_data_root
 from content_intelligence.storage import StorageError, _SingleWriter, open_storage, stable_store_id
 
 _EXPORT_FORMATS = ("jsonl", "markdown", "sqlite")
+_SENSITIVE_KEY_FRAGMENTS = ("password", "secret", "credential", "token", "authorization", "cookie", "api_key", "access_key", "private_key")
+
+
+def _without_credentials(value: Any) -> Any:
+    """Return a JSON-like value without fields that could carry credentials."""
+    if isinstance(value, dict):
+        return {key: _without_credentials(item) for key, item in value.items()
+                if not any(fragment in str(key).casefold() for fragment in _SENSITIVE_KEY_FRAGMENTS)}
+    if isinstance(value, list):
+        return [_without_credentials(item) for item in value]
+    return value
 
 
 def _atomic_bytes(path: Path, body: bytes) -> None:
@@ -156,7 +167,7 @@ def _redistributable_rows(config: dict[str, Any], dataset_id: str,
         approval = rights_by_source.get(source_id)
         if not approval or not approval.get("redistribute_allowed"):
             continue
-        item = json.loads(json.dumps(row, ensure_ascii=False))
+        item = _without_credentials(json.loads(json.dumps(row, ensure_ascii=False)))
         if not approval.get("body_allowed"):
             item.get("metadata", {}).pop("summary", None)
             if item.get("rights"):
@@ -295,6 +306,12 @@ def publish_change_segment(config: dict[str, Any], after_sequence: int = 0,
                            ("schema_version", "sequence", "event_id", "event_type", "occurred_at",
                             "entity_type", "entity_id", "revision", "dataset_id", "payload") if key in event}
                           for event in page["events"]]
+                for event, source_event in zip(events, page["events"]):
+                    targets = source_event.get("current_datasets")
+                    if not targets and isinstance(event.get("payload"), dict):
+                        targets = event["payload"].get("dataset_ids")
+                    if targets:
+                        event["dataset_ids"] = sorted(set(targets))
                 if config.get("rights_governance", {}).get("mode", "compatibility") == "strict":
                     from content_intelligence.source_rights import RightsGateError, approved_source
                     allowed = {}
@@ -305,16 +322,25 @@ def publish_change_segment(config: dict[str, Any], after_sequence: int = 0,
                                 approval = approved_source(config, source)
                             except RightsGateError:
                                 approval = None
-                            allowed[source_id] = bool(approval and approval.get("redistribute_allowed"))
+                            allowed[source_id] = approval
                     filtered = []
                     content_types = {"content.created", "content.revised", "dataset.membership_added"}
                     for event in events:
+                        if isinstance(event.get("payload"), dict):
+                            event["payload"] = _without_credentials(event["payload"])
                         source_id = event.get("payload", {}).get("source", {}).get("source_id")
-                        if source_id is not None and not allowed.get(source_id, False):
+                        approval = allowed.get(source_id) if source_id is not None else None
+                        if source_id is not None and not (approval and approval.get("redistribute_allowed")):
                             if event.get("event_type") in content_types:
                                 continue
                             event["payload"] = {key: value for key, value in event.get("payload", {}).items()
                                                 if key in {"id", "revision", "rights"}}
+                        elif (event.get("event_type") in content_types and approval
+                              and not approval.get("body_allowed")):
+                            event["payload"].pop("metadata", None)
+                            event["payload"]["assets"] = []
+                            if isinstance(event["payload"].get("rights"), dict):
+                                event["payload"]["rights"]["status"] = "restricted"
                         filtered.append(event)
                     events = filtered
                 body = "".join(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"

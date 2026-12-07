@@ -22,6 +22,7 @@ The examples use Python's standard library and a copied exports directory; no Co
 
 ```sh
 python examples/read_exports.py --hub-dir ./exports --dataset news --format jsonl
+python examples/read_exports.py --hub-dir ./exports --verify-all
 python examples/consume_changes.py --hub-dir ./exports --consumer-db ./consumer.sqlite --consumer-id mindos --dataset news
 python examples/consume_changes.py --hub-dir ./exports --consumer-db ./other.sqlite --consumer-id agent-research --dataset news
 python examples/data_hub_consumers.py mindos --hub-dir ./exports --dataset news
@@ -29,7 +30,11 @@ python examples/data_hub_consumers.py ri --hub-dir ./exports --dataset documents
 python examples/data_hub_consumers.py topic --hub-dir ./exports --dataset health-topics
 ```
 
+For file transfer, publish into a staging directory, run `--verify-all`, then copy the complete `exports/` generation to a new destination and atomically switch the consumer's active directory only after a second verification. Preserve the old generation until readers have moved forward. Use a trusted authenticated transfer channel and storage encryption appropriate to the data; hashes detect accidental corruption but do not authenticate the publisher. Include backups/restores in the operator's retention plan. A stale copied generation cannot be remotely revoked.
+
 Each local SQLite database binds one consumer id, store id, schema, and dataset scope. Event application, invalidations, and cursor advancement share a transaction. Invalidations persist until reviewed/cleared by the consuming application; they are not silently truncated. A replay after a committed cursor does not reapply a segment. Store changes, missing ranges, or expired cursors leave `resync_required` set. Run with `--resync` to replace local projections only after every published JSONL snapshot validates and shares the current CDC watermark; the cursor commits with the rebuilt state. If snapshots are stale or mixed, resync remains pending. In File mode, the consumer uses snapshot-only reconciliation and marks itself stale whenever the catalog generation changes; invoke `--resync` to apply the new full snapshot. Consumers must re-check citations and rights before relying on a draft.
+
+To acknowledge an invalidation after processing it, call `consume_changes.py` with the consumer DB, identity, dataset and `--ack-invalidation <event_id>`. Acknowledging does not move the CDC cursor and is refused while resync is required. Rebinding an existing consumer database to a new identity or scope requires explicit `--reset-binding --resync`; ordinary runs fail closed on a binding mismatch.
 
 The example projections are intentionally limited: MindOS receives cited evidence notes; RI gets a review-only import manifest that does not write to its knowledge base; topic-material indexing includes source/version metadata and explicitly emits no medical advice or recommendations. They do not assert that those product integrations have been deployed.
 

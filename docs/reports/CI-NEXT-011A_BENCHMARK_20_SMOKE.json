@@ -1,0 +1,69 @@
+{
+  "synthetic": true,
+  "items": 20,
+  "events_cursor": 40,
+  "segments": 1,
+  "consumer_cursor": 40,
+  "wall_seconds": 3.792,
+  "cpu_seconds": 0.422,
+  "peak_traced_python_bytes": 1456851,
+  "peak_rss_bytes": 36020224,
+  "environment": {
+    "os": "Windows-10-10.0.19045-SP0",
+    "python": "3.12.9",
+    "sqlite": "3.45.3",
+    "filesystem_path": "E:\\workSpace\\AIProject\\ai-platform\\products\\content-intelligence\\.tmp-benchmark-011a-smoke3"
+  },
+  "stages": {
+    "store_writes": {
+      "wall_seconds": 2.171852,
+      "rows_per_second": 9.21,
+      "operation_latency_ms": {
+        "p50": 100.7769,
+        "p95": 130.9958
+      }
+    },
+    "snapshot_exports_jsonl_sqlite": {
+      "wall_seconds": 0.462149,
+      "cpu_seconds": 0.1875
+    },
+    "cdc_publication": {
+      "wall_seconds": 0.233151,
+      "segments": 1,
+      "events_per_second": 171.56,
+      "page_latency_ms": {
+        "p50": 233.1507,
+        "p95": 233.1507
+      }
+    },
+    "directory_copy": {
+      "wall_seconds": 0.045572,
+      "cpu_seconds": 0.03125
+    },
+    "detached_jsonl_read": {
+      "wall_seconds": 0.019956,
+      "cpu_seconds": 0.015625
+    },
+    "complete_generation_verification": {
+      "wall_seconds": 0.067122,
+      "cpu_seconds": 0.0625
+    },
+    "consumer_projection": {
+      "wall_seconds": 0.616384,
+      "cpu_seconds": 0.09375
+    },
+    "consumer_full_resync": {
+      "wall_seconds": 0.176274,
+      "cpu_seconds": 0.03125
+    }
+  },
+  "producer_bytes": 234758,
+  "copied_hub_bytes": 144611,
+  "consumer_db_bytes": 61440,
+  "work_dir": "E:\\workSpace\\AIProject\\ai-platform\\products\\content-intelligence\\.tmp-benchmark-011a-smoke3",
+  "limitations": [
+    "synthetic local SQLite workload",
+    "stage p50/p95 describe per-write and CDC-page latency; pipeline stage wall times are one run",
+    "not cross-machine or product integration acceptance"
+  ]
+}

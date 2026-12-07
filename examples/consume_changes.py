@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Callable
 
 
 def load_state(path: Path) -> dict:
@@ -161,7 +162,8 @@ def _hub_snapshot(exports: Path, entry: dict, store_id: str) -> tuple[dict, list
     manifest_path = _verified_file(exports, reference["manifest_relative_path"],
                                    reference["manifest_sha256"], reference["manifest_size_bytes"])
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if (manifest.get("store_id") != store_id or manifest.get("dataset_id") != entry["dataset_id"]
+    if (manifest.get("schema_version") != "1.0" or manifest.get("store_id") != store_id
+            or manifest.get("dataset_id") != entry["dataset_id"]
             or manifest.get("format") != "jsonl"):
         raise ValueError("snapshot manifest does not match catalog")
     artifact = _verified_file(manifest_path.parent, manifest["artifact"], manifest["sha256"], manifest["size_bytes"])
@@ -176,14 +178,16 @@ def _hub_snapshot(exports: Path, entry: dict, store_id: str) -> tuple[dict, list
 
 
 def consume_hub(exports_path: Path, database: Path, consumer_id: str, dataset_scope: str,
-                *, resync: bool = False) -> dict:
+                *, resync: bool = False, allow_rebind: bool = False,
+                fault_hook: Callable[[str], None] | None = None) -> dict:
     """Apply copied Data Hub artifacts transactionally in a consumer-owned SQLite DB."""
     exports = exports_path.expanduser().resolve()
     catalog_path = exports / "catalog.json"
     if catalog_path.stat().st_size > 2_000_000:
         raise ValueError("Data Hub catalog exceeds size limit")
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-    if catalog.get("schema_version") != "1.0" or not isinstance(catalog.get("store_id"), str):
+    if (catalog.get("schema_version") != "1.0" or not isinstance(catalog.get("store_id"), str)
+            or len(catalog["store_id"]) != 32 or any(char not in "0123456789abcdef" for char in catalog["store_id"])):
         raise ValueError("unsupported Data Hub catalog")
     dataset = next((item for item in catalog.get("datasets", []) if item.get("dataset_id") == dataset_scope), None)
     if not dataset:
@@ -197,17 +201,22 @@ def consume_hub(exports_path: Path, database: Path, consumer_id: str, dataset_sc
           CREATE TABLE IF NOT EXISTS content_items(dataset_id TEXT NOT NULL,content_id TEXT NOT NULL,revision INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(dataset_id,content_id));
           CREATE TABLE IF NOT EXISTS applied_events(event_id TEXT PRIMARY KEY,sequence INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS pending_invalidations(event_id TEXT PRIMARY KEY,sequence INTEGER NOT NULL,reason TEXT NOT NULL,entity_id TEXT,dataset_id TEXT);
+          CREATE TABLE IF NOT EXISTS invalidation_acknowledgements(event_id TEXT PRIMARY KEY,acknowledged_at TEXT NOT NULL);
         """)
         state = dict(db.execute("SELECT key,value FROM consumer_state"))
         existing_id = state.get("consumer_id")
         existing_store = state.get("store_id")
         existing_scope = state.get("dataset_scope")
-        if existing_id and (existing_id != consumer_id or existing_scope != dataset_scope):
-            raise ValueError("consumer database is already bound to a different consumer or dataset scope")
+        binding_mismatch = bool(existing_id and (existing_id != consumer_id or existing_scope != dataset_scope
+                                                  or state.get("schema_version") != "1.0"))
+        if binding_mismatch and not (allow_rebind and resync):
+            raise ValueError("consumer database binding differs; explicit reset plus full resync is required")
         cursor = int(state.get("applied_cursor", "0"))
         needs_resync = state.get("resync_required") == "1"
         file_snapshot_mode = dataset.get("mode") == "file"
         if existing_store and existing_store != catalog["store_id"]:
+            needs_resync = True
+        if binding_mismatch:
             needs_resync = True
         current_rights_fingerprint = catalog.get("rights_register_sha256") or ""
         if "rights_register_sha256" in state and state["rights_register_sha256"] != current_rights_fingerprint:
@@ -225,9 +234,23 @@ def consume_hub(exports_path: Path, database: Path, consumer_id: str, dataset_sc
             if changes_catalog.get("store_id") != catalog["store_id"]:
                 needs_resync = True
         if resync:
+            # Persist stale status before validating large snapshot sets. A validation
+            # error or process death must never leave the old projection looking current.
+            db.execute("BEGIN IMMEDIATE")
+            marker = {"consumer_id": consumer_id, "store_id": catalog["store_id"],
+                      "dataset_scope": dataset_scope, "schema_version": "1.0",
+                      "applied_cursor": str(cursor), "resync_required": "1"}
+            db.executemany("INSERT INTO consumer_state VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", marker.items())
+            db.commit()
             watermark = changes_catalog.get("high_water_mark")
             rows_by_dataset = []
-            for entry in catalog.get("datasets", []):
+            entries = catalog.get("datasets", [])
+            scopes = [entry.get("dataset_id") for entry in entries]
+            if len(scopes) != len(set(scopes)) or dataset_scope not in scopes:
+                raise ValueError("full snapshot set has duplicate or missing dataset scopes")
+            for entry in entries:
+                if entry.get("schema_version") != "1.0":
+                    raise ValueError("full snapshot catalog contains an unsupported dataset schema")
                 if "jsonl" not in entry.get("formats", []):
                     raise ValueError("full reconciliation needs a JSONL snapshot for every published dataset")
                 manifest, rows = _hub_snapshot(exports, entry, catalog["store_id"])
@@ -237,10 +260,14 @@ def consume_hub(exports_path: Path, database: Path, consumer_id: str, dataset_sc
                 elif manifest.get("high_water_mark") != watermark:
                     raise ValueError("published snapshots do not share the current CDC watermark; full resync remains required")
                 rows_by_dataset.append((entry["dataset_id"], rows))
+            if fault_hook:
+                fault_hook("after_snapshot_read")
             db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM content_items")
             db.execute("DELETE FROM pending_invalidations")
             for scope, rows in rows_by_dataset:
+                if scope != dataset_scope:
+                    continue
                 for row in rows:
                     db.execute("INSERT INTO content_items VALUES(?,?,?,?)",
                                (scope, row["id"], row["revision"], json.dumps(row, ensure_ascii=False, sort_keys=True)))
@@ -251,14 +278,23 @@ def consume_hub(exports_path: Path, database: Path, consumer_id: str, dataset_sc
                       "snapshot_generation": str(catalog.get("generation", "")),
                       "last_segment_id": next((item.get("segment_id") for item in changes_catalog.get("segments", [])
                                                 if item.get("to_sequence_inclusive") == watermark), "")}
+            if fault_hook:
+                fault_hook("after_projection_mutations")
+                fault_hook("before_cursor_update")
             db.executemany("INSERT INTO consumer_state VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", values.items())
+            if fault_hook:
+                fault_hook("before_commit")
             db.commit()
+            if fault_hook:
+                fault_hook("after_commit")
             return {"consumer_id": consumer_id, "cursor": watermark, "resynced": True,
                     "items": sum(len(rows) for _, rows in rows_by_dataset), "snapshot_only": file_snapshot_mode}
         if needs_resync:
             db.execute("INSERT INTO consumer_state VALUES('consumer_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (consumer_id,))
             db.execute("INSERT INTO consumer_state VALUES('store_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (catalog["store_id"],))
             db.execute("INSERT INTO consumer_state VALUES('dataset_scope',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (dataset_scope,))
+            db.execute("INSERT INTO consumer_state VALUES('schema_version','1.0') ON CONFLICT(key) DO UPDATE SET value='1.0'")
+            db.execute("INSERT INTO consumer_state VALUES('rights_register_sha256',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (current_rights_fingerprint,))
             db.execute("INSERT INTO consumer_state VALUES('resync_required','1') ON CONFLICT(key) DO UPDATE SET value='1'")
             db.commit()
             return {"consumer_id": consumer_id, "cursor": cursor, "resync_required": True, "applied": 0}
@@ -288,6 +324,8 @@ def consume_hub(exports_path: Path, database: Path, consumer_id: str, dataset_sc
             for line in stream:
                 if line.strip():
                     events.append(json.loads(line))
+        if fault_hook:
+            fault_hook("after_segment_read")
         if len(events) != manifest.get("event_count"):
             raise ValueError("CDC event count does not match manifest")
         sequence_values = [event.get("sequence") for event in events]
@@ -304,23 +342,35 @@ def consume_hub(exports_path: Path, database: Path, consumer_id: str, dataset_sc
                 continue
             payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
             entity_id = event.get("entity_id")
-            scope = event.get("dataset_id") or dataset_scope
-            if scope == dataset_scope and event.get("event_type") in {"content.created", "content.revised", "dataset.membership_added"} and payload.get("id"):
+            explicit_scope = event.get("dataset_id") or payload.get("dataset_id")
+            target_scopes = set(event.get("dataset_ids", [])) | set(payload.get("dataset_ids", []))
+            applies_to_scope = (explicit_scope == dataset_scope or dataset_scope in target_scopes)
+            scope = dataset_scope if applies_to_scope else explicit_scope
+            if applies_to_scope and event.get("event_type") in {"content.created", "content.revised"} and payload.get("id"):
                 db.execute("INSERT INTO content_items VALUES(?,?,?,?) ON CONFLICT(dataset_id,content_id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",
                            (dataset_scope, payload["id"], payload.get("revision", event.get("revision") or 1), json.dumps(payload, ensure_ascii=False, sort_keys=True)))
             reason = event.get("event_type")
-            if reason in {"content.revised", "content.withdrawn", "dataset.membership_removed", "asset.rights_downgraded", "asset.quarantined"}:
+            if applies_to_scope and reason in {"content.revised", "content.withdrawn", "dataset.membership_removed", "asset.rights_downgraded", "asset.quarantined"}:
                 db.execute("INSERT OR IGNORE INTO pending_invalidations VALUES(?,?,?,?,?)",
                            (event["event_id"], event["sequence"], reason, entity_id, scope))
-                if scope == dataset_scope and entity_id:
+                if entity_id:
                     db.execute("DELETE FROM content_items WHERE dataset_id=? AND content_id=?", (dataset_scope, entity_id))
+        if fault_hook:
+            fault_hook("after_projection_mutations")
         new_cursor = manifest["to_sequence_inclusive"]
         values = {"consumer_id": consumer_id, "store_id": catalog["store_id"], "dataset_scope": dataset_scope,
                   "schema_version": "1.0", "applied_cursor": str(new_cursor), "resync_required": "0",
                   "last_segment_id": manifest["segment_id"],
                   "rights_register_sha256": current_rights_fingerprint}
+        if fault_hook:
+            fault_hook("before_cursor_update")
         db.executemany("INSERT INTO consumer_state VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", values.items())
+        if fault_hook:
+            fault_hook("before_commit")
         db.commit()
+        if fault_hook:
+            fault_hook("after_commit")
+            fault_hook("before_output")
         return {"consumer_id": consumer_id, "cursor": new_cursor, "applied": len(events),
                 "pending_invalidations": db.execute("SELECT COUNT(*) FROM pending_invalidations").fetchone()[0],
                 "resync_required": False}
@@ -332,10 +382,44 @@ def consume_hub(exports_path: Path, database: Path, consumer_id: str, dataset_sc
         db.close()
 
 
+def acknowledge_invalidation(database: Path, consumer_id: str, dataset_scope: str,
+                            event_id: str) -> dict:
+    """Acknowledge one processed invalidation without altering the CDC cursor."""
+    db = sqlite3.connect(database)
+    try:
+        state = dict(db.execute("SELECT key,value FROM consumer_state"))
+        if state.get("consumer_id") != consumer_id or state.get("dataset_scope") != dataset_scope:
+            raise ValueError("consumer database binding does not match this acknowledgement")
+        if state.get("resync_required") == "1":
+            raise ValueError("cannot acknowledge invalidations while full resync is required")
+        db.execute("""CREATE TABLE IF NOT EXISTS invalidation_acknowledgements(
+            event_id TEXT PRIMARY KEY, acknowledged_at TEXT NOT NULL)""")
+        db.execute("BEGIN IMMEDIATE")
+        pending = db.execute("SELECT 1 FROM pending_invalidations WHERE event_id=? AND dataset_id=?",
+                             (event_id, dataset_scope)).fetchone()
+        previous = db.execute("SELECT 1 FROM invalidation_acknowledgements WHERE event_id=?", (event_id,)).fetchone()
+        if not pending and not previous:
+            raise ValueError("invalidation is not pending for this dataset scope")
+        if pending:
+            from datetime import datetime, timezone
+            acknowledged_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            db.execute("INSERT OR IGNORE INTO invalidation_acknowledgements VALUES(?,?)", (event_id, acknowledged_at))
+            db.execute("DELETE FROM pending_invalidations WHERE event_id=? AND dataset_id=?", (event_id, dataset_scope))
+        db.commit()
+        return {"event_id": event_id, "dataset_scope": dataset_scope,
+                "acknowledged": True, "cursor": int(state.get("applied_cursor", "0"))}
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="config.yaml")
-    parser.add_argument("--cursor-file", required=True)
+    parser.add_argument("--cursor-file")
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--file-bundle", help="latest ResearchBundle manifest for File-mode full reconciliation")
     parser.add_argument("--hub-dir", type=Path, help="copied exports/ directory; does not require Content Intelligence")
@@ -343,15 +427,28 @@ def main() -> int:
     parser.add_argument("--consumer-id", help="stable identity for this independent consumer")
     parser.add_argument("--dataset", help="dataset scope for Data Hub consumption")
     parser.add_argument("--resync", action="store_true", help="apply and verify a complete same-watermark snapshot")
+    parser.add_argument("--reset-binding", action="store_true", help="allow consumer id/scope rebind only with --resync")
+    parser.add_argument("--ack-invalidation", help="acknowledge one already-processed pending invalidation")
     args = parser.parse_args()
-    cursor_file = Path(args.cursor_file).expanduser().resolve()
-    state = load_state(cursor_file)
+    if args.reset_binding and not (args.hub_dir and args.resync):
+        parser.error("--reset-binding requires --hub-dir and --resync")
+    if args.ack_invalidation:
+        if not args.consumer_db or not args.consumer_id or not args.dataset:
+            parser.error("--ack-invalidation requires --consumer-db, --consumer-id, and --dataset")
+        result = acknowledge_invalidation(args.consumer_db, args.consumer_id, args.dataset, args.ack_invalidation)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     if args.hub_dir:
         if not args.consumer_db or not args.consumer_id or not args.dataset:
             parser.error("--hub-dir requires --consumer-db, --consumer-id, and --dataset")
-        result = consume_hub(args.hub_dir, args.consumer_db, args.consumer_id, args.dataset, resync=args.resync)
+        result = consume_hub(args.hub_dir, args.consumer_db, args.consumer_id, args.dataset,
+                             resync=args.resync, allow_rebind=args.reset_binding)
         print(json.dumps(result, ensure_ascii=False))
         return 0
+    if not args.cursor_file:
+        parser.error("legacy CLI mode requires --cursor-file")
+    cursor_file = Path(args.cursor_file).expanduser().resolve()
+    state = load_state(cursor_file)
     if args.file_bundle:
         state, changed = reconcile_file_snapshot(state, args.file_bundle)
         persist_state(cursor_file, state)
