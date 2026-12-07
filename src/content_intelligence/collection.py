@@ -53,9 +53,14 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                 continue
             provider_name = source["provider"]
             provider_cfg = config.get("providers", {}).get(provider_name, {"enabled": True})
+            source_started = time.monotonic()
+            source_started_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            source_before = {key: job[key] for key in ("discovered", "inserted", "updated", "unchanged", "failed")}
             if source.get("enabled", True) is False or provider_cfg.get("enabled", False) is False:
                 job["skipped"] += 1
-                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "SKIPPED_DISABLED"})
+                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "SKIPPED_DISABLED",
+                    "attempted_at": source_started_at, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                    "latency_ms": 0, "rights_state": source.get("rights_status", "unknown")})
                 persist_job()
                 continue
             try:
@@ -81,6 +86,8 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                         source, checkpoint, max_candidates=source_count_limit)
                 else:
                     candidates, cursor, feed_result = provider.discover(source, checkpoint)
+                source_retry_after_seconds = (_retry_after_seconds(feed_result.headers.get("retry-after"))
+                                              if feed_result else None)
                 if len(candidates) > source_count_limit:
                     candidates = candidates[:source_count_limit]
                     budget_hit = True
@@ -130,9 +137,8 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                     discovery_failed = True
                     job["failed"] += 1
                     job["error_codes"].append(feed_result.error_code)
-                    retry_after = _retry_after_seconds(feed_result.headers.get("retry-after"))
-                    if retry_after is not None:
-                        job["retry_after_seconds"] = retry_after
+                    if source_retry_after_seconds is not None:
+                        job["retry_after_seconds"] = source_retry_after_seconds
                     stats_code = 1
                 if budget_hit:
                     job["failed"] += 1
@@ -166,7 +172,19 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                 retry_pending = bool(cursor and cursor.get("retry_candidates"))
                 job.setdefault("source_results", []).append({"source_id": source["id"],
                     "http_status": feed_result.status_code if feed_result else None,
-                    "discovered": len(candidates), "failed": job["failed"] - failed_before,
+                    "attempted_at": source_started_at,
+                    "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                    "latency_ms": round((time.monotonic() - source_started) * 1000, 2),
+                    "retry_after_seconds": source_retry_after_seconds,
+                    "discovered": job["discovered"] - source_before["discovered"],
+                    "inserted": job["inserted"] - source_before["inserted"],
+                    "updated": job["updated"] - source_before["updated"],
+                    "unchanged": job["unchanged"] - source_before["unchanged"],
+                    "failed": job["failed"] - failed_before,
+                    "missing_published_at": sum(1 for item in candidates if not item.published_at),
+                    "duplicate_ratio": (job["unchanged"] - source_before["unchanged"]) / max(1, job["discovered"] - source_before["discovered"]),
+                    "backlog": len(candidate_retries) + len(failed_candidates),
+                    "rights_state": "approved" if approval is not None else source.get("rights_status", "unknown"),
                     "continuation_pending": continuation_pending,
                     "retry_pending": retry_pending,
                     "failed_candidate_count": len(cursor.get("failed_candidates", [])) if cursor else 0,
@@ -180,13 +198,19 @@ def collect_dataset(config: dict[str, Any], dataset_id: str, *, job_id: str | No
                 job["error_codes"].append(exc.code)
                 if exc.retry_after_seconds is not None:
                     job["retry_after_seconds"] = exc.retry_after_seconds
-                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "failed", "error_code": exc.code})
+                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "failed", "error_code": exc.code,
+                    "attempted_at": source_started_at, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                    "latency_ms": round((time.monotonic() - source_started) * 1000, 2),
+                    "retry_after_seconds": exc.retry_after_seconds,
+                    "failed": job["failed"] - source_before["failed"], "rights_state": source.get("rights_status", "unknown")})
                 persist_job()
             except RightsGateError as exc:
                 job["failed"] += 1
                 stats_code = 1
                 job["error_codes"].append("RIGHTS_NOT_APPROVED")
-                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "blocked", "error_code": "RIGHTS_NOT_APPROVED", "reason": str(exc)})
+                job.setdefault("source_results", []).append({"source_id": source["id"], "status": "blocked", "error_code": "RIGHTS_NOT_APPROVED", "reason": str(exc),
+                    "attempted_at": source_started_at, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                    "latency_ms": round((time.monotonic() - source_started) * 1000, 2), "rights_state": "blocked"})
                 persist_job()
     finally:
         store.close()
@@ -312,6 +336,16 @@ def _atomic_write(path: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(content); stream.flush(); os.fsync(stream.fileno())
-        os.replace(temp, path)
+        for attempt in range(8):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                # Windows readers can briefly deny replacement while an open
+                # handle is being closed. Retry that specific transient case;
+                # all other errors and a persistent lock still fail closed.
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(min(0.02 * (2 ** attempt), 0.2))
     finally:
         Path(temp).unlink(missing_ok=True)

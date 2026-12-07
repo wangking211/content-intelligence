@@ -285,6 +285,11 @@ def test_kill_runner_during_feed_read_preserves_checkpoint_and_retry_is_idempote
             interrupted_job = next((job for job in jobs if job.get("job_id") == first_job_id), None)
             completed_job = next((job for job in jobs if job.get("status") == "succeeded" and
                                   job.get("job_id") != first_job_id and not job.get("request_id")), None)
+            # The deterministic third-feed response blocks until this event is
+            # released. Release it as soon as the retry reaches that response;
+            # waiting for a succeeded job first deadlocks the test on Windows.
+            if entered_replay.is_set():
+                release_replay.set()
             if (interrupted_job and interrupted_job.get("status") == "interrupted" and completed_job and
                     entered_replay.is_set()):
                 break

@@ -19,6 +19,7 @@ from content_intelligence.config import ConfigError, load_config, resolve_data_r
 from content_intelligence.services import (RetryCooldown, config_etag, enqueue_collection, enqueue_export,
     jobs_page as query_jobs_page, list_exports, overview, providers, query_items, retry_job, save_config)
 from content_intelligence.source_catalog import CatalogError, add_templates, catalog_view
+from content_intelligence.source_health import source_health as summarize_source_health
 from content_intelligence.storage import open_storage
 
 MAX_BODY = 256_000
@@ -135,6 +136,16 @@ def create_app(config_path: str | Path) -> FastAPI:
                 result.append({"dataset": d["id"], **_redact(s)})
         return JSONResponse({"items": result, "etag": config_etag(config_file)}, headers={"ETag": config_etag(config_file)})
 
+    @app.get("/api/v1/source-health")
+    def source_health(dataset: str | None = None, window_hours: int = 168,
+                      limit: int = 100, offset: int = 0):
+        try:
+            result = summarize_source_health(resolve_data_root(cfg()) / "jobs", window_hours=window_hours,
+                                             limit=limit, offset=offset, dataset_id=dataset)
+        except ValueError as exc:
+            raise HTTPException(422, "invalid source-health query") from exc
+        return result
+
     @app.get("/api/v1/catalog")
     def get_catalog(category: str | None = None, provider: str | None = None,
                     availability: str | None = None):
@@ -196,6 +207,8 @@ def create_app(config_path: str | Path) -> FastAPI:
         # Uses only the configured safe provider and returns only probe metadata.
         from content_intelligence.optional_providers import ProviderRegistry
         try:
+            from content_intelligence.source_rights import RightsGateError, approved_source
+            approved_source(c, source)
             instance = ProviderRegistry(c.get("providers", {}), c.get("policy", {})).create(source["provider"])
             if hasattr(instance, "discover"):
                 if source["provider"] == "native_rss":
@@ -210,6 +223,8 @@ def create_app(config_path: str | Path) -> FastAPI:
                 return {"status": "available" if state in {"ok", "not_modified", "unknown"} else "unavailable",
                         "candidate_count": len(candidates)}
             return {"status": "not_probed"}
+        except RightsGateError as exc:
+            raise HTTPException(403, "RIGHTS_NOT_APPROVED") from exc
         except Exception as exc:
             return {"status": "unavailable", "error_code": getattr(exc, "code", "UNAVAILABLE")}
 

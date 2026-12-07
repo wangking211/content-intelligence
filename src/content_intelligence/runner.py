@@ -207,12 +207,14 @@ def _run_due_locked(config: dict[str, Any], now: datetime | None, collect_fn: Ca
             _write_json(job_path, job)
 
         changed = bool(record.pop("invalidate_checkpoint", False))
+        failure_phase = "collect"
         try:
             scoped = {**config, "datasets": [{**dataset, "sources": [source]}]}
             result, code = collect_fn(scoped, dataset["id"], job_id=run_id,
                                       selected_source_ids={source["id"]},
                                       clear_checkpoints={f"{dataset['id']}--{source['id']}"} if changed else set(),
                                       on_update=persist_progress)
+            failure_phase = "finalize"
             job.update(result)
             job["source_id"] = source["id"]
             job["config_fingerprint"] = record["config_fingerprint"]
@@ -246,8 +248,11 @@ def _run_due_locked(config: dict[str, Any], now: datetime | None, collect_fn: Ca
             # Persist a bounded category only; exception text can contain URLs or secrets.
             finished_now = _now() if wall_clock else attempt_now
             code = getattr(exc, "code", "RUN_FAILED")
-            job.update({"status": "failed", "finished_at": iso_utc(finished_now), "error_codes": [str(code)[:64]]})
-            record.update({"status": "failed", "last_error": str(code)[:64]})
+            error_type = type(exc).__name__[:64]
+            job.update({"status": "failed", "finished_at": iso_utc(finished_now),
+                        "error_codes": [str(code)[:64]], "error_type": error_type,
+                        "error_phase": failure_phase})
+            record.update({"status": "failed", "last_error": str(code)[:64], "last_error_type": error_type})
             record.pop("running_job", None)
             delay = _retry_seconds(record, settings, str(code), None,
                                    random_value if random_value is not None else random.random())

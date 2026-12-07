@@ -10,7 +10,7 @@
       "type": "array", "minItems": 6,
       "items": {
         "type": "object",
-        "required": ["template_id", "version", "title", "category", "provider", "source_type", "source_url", "documentation_url", "checked_at", "recommended_interval_seconds", "required_capabilities", "rights_status", "status", "notes"],
+        "required": ["template_id", "version", "title", "category", "provider", "source_type", "source_url", "documentation_url", "checked_at", "endpoint_verification", "provider_capabilities", "required_scopes", "suggested_interval", "recommended_interval_seconds", "required_capabilities", "rights_status", "status", "notes"],
         "properties": {
           "template_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"},
           "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
@@ -21,6 +21,10 @@
           "source_url": {"type": ["string", "null"], "format": "uri"},
           "documentation_url": {"type": "string", "format": "uri"},
           "checked_at": {"type": ["string", "null"], "format": "date"},
+          "endpoint_verification": {"enum": ["verified", "documented", "configuration_required", "unverified"]},
+          "provider_capabilities": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "required_scopes": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "suggested_interval": {"type": "string", "minLength": 1, "maxLength": 100},
           "recommended_interval_seconds": {"type": "integer", "minimum": 60},
           "required_capabilities": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
           "rights_status": {"const": "unknown"},

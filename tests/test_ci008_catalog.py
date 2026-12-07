@@ -16,13 +16,13 @@ def _config(path):
     return value
 
 
-def test_catalog_contains_six_inert_categories_and_only_verified_sources_are_importable():
+def test_catalog_contains_versioned_inert_categories_and_only_verified_sources_are_importable():
     catalog = load_catalog()
     assert {item["category"] for item in catalog["templates"]} == {
         "news", "research", "video", "podcast", "open_source", "enterprise_blog"}
     config = {"datasets": []}
     view = catalog_view(config)
-    assert len(view["items"]) == 6
+    assert len(view["items"]) == len(catalog["templates"]) >= 20
     assert all(item["default_enabled"] is False for item in view["items"])
     assert all(item["rights_status"] == "unknown" for item in view["items"])
     assert all(item["availability"] == "needs_configuration"
@@ -73,7 +73,7 @@ def test_catalog_cli_list_does_not_require_web_extra(capsys, tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
     assert main(["catalog", "list", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
-    assert len(result["items"]) == 6
+    assert len(result["items"]) == len(load_catalog()["templates"]) >= 20
     assert main(["catalog", "add", "--config", "missing.yaml", "--dataset", "news",
                  "--template", "arxiv-cs-ai-rss"]) == 2
 

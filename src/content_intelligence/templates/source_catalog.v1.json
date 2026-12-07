@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "catalog_version": "1.0.0",
+  "catalog_version": "1.1.0",
   "templates": [
     {
       "template_id": "hacker-news-rss",
@@ -17,7 +17,13 @@
       "rights_status": "unknown",
       "status": "candidate",
       "notes": "Confirm the feed URL from the official site and applicable automated access terms before configuring it. Metadata only unless separately authorized.",
-      "item_type": "article"
+      "item_type": "article",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "1800 seconds"
     },
     {
       "template_id": "arxiv-cs-ai-rss",
@@ -34,7 +40,13 @@
       "rights_status": "unknown",
       "status": "verified",
       "notes": "Official category feed. Collect metadata and links only unless item-specific rights permit more.",
-      "item_type": "article"
+      "item_type": "article",
+      "endpoint_verification": "verified",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
     },
     {
       "template_id": "video-channel-configure",
@@ -47,11 +59,19 @@
       "documentation_url": "https://github.com/agent-reach/agent-reach",
       "checked_at": null,
       "recommended_interval_seconds": 21600,
-      "required_capabilities": ["agent_reach"],
+      "required_capabilities": [
+        "agent_reach"
+      ],
       "rights_status": "unknown",
       "status": "candidate",
       "notes": "Add a channel URL only after confirming access permission. Metadata only; subtitles require a separate explicit grant.",
-      "item_type": "video"
+      "item_type": "video",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "external_metadata_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
     },
     {
       "template_id": "podcast-feed-configure",
@@ -68,7 +88,13 @@
       "rights_status": "unknown",
       "status": "candidate",
       "notes": "No feed URL is prefilled. Configure an authorized publisher RSS URL; enclosure media is not downloaded.",
-      "item_type": "audio"
+      "item_type": "audio",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "43200 seconds"
     },
     {
       "template_id": "github-release-feed-configure",
@@ -85,7 +111,13 @@
       "rights_status": "unknown",
       "status": "candidate",
       "notes": "A repository-specific release feed must be configured and verified; no guessed RSSHub route or repository is included.",
-      "item_type": "repository"
+      "item_type": "repository",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "14400 seconds"
     },
     {
       "template_id": "enterprise-blog-configure",
@@ -102,7 +134,485 @@
       "rights_status": "unknown",
       "status": "candidate",
       "notes": "Select the publisher's official page and verify automated access terms before adding it. Full text remains disabled.",
-      "item_type": "webpage"
+      "item_type": "webpage",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "openai-news-rss",
+      "version": "1.0.0",
+      "title": "OpenAI official news RSS",
+      "category": "news",
+      "provider": "native_rss",
+      "source_type": "rss",
+      "source_url": null,
+      "documentation_url": "https://openai.com/news/",
+      "checked_at": null,
+      "recommended_interval_seconds": 3600,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Feed endpoint is reported by community sources, not confirmed in current official docs; keep unconfigured pending operator verification.",
+      "item_type": "article",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "3600 seconds"
+    },
+    {
+      "template_id": "openai-status-rss",
+      "version": "1.0.0",
+      "title": "OpenAI service status feed",
+      "category": "news",
+      "provider": "native_rss",
+      "source_type": "rss",
+      "source_url": null,
+      "documentation_url": "https://status.openai.com/",
+      "checked_at": null,
+      "recommended_interval_seconds": 900,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Configure an official status feed only after validating the endpoint.",
+      "item_type": "article",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "900 seconds"
+    },
+    {
+      "template_id": "microsoft-ai-blog",
+      "version": "1.0.0",
+      "title": "Microsoft AI blog",
+      "category": "enterprise_blog",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://blogs.microsoft.com/ai/",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Configure exact official page; HTML collection remains subject to terms.",
+      "item_type": "webpage",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "google-deepmind-blog",
+      "version": "1.0.0",
+      "title": "Google DeepMind blog",
+      "category": "enterprise_blog",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://deepmind.google/discover/blog/",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Configure exact official page after access and terms review.",
+      "item_type": "webpage",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "anthropic-news",
+      "version": "1.0.0",
+      "title": "Anthropic news",
+      "category": "enterprise_blog",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://www.anthropic.com/news",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Configure exact official page after access and terms review.",
+      "item_type": "webpage",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "openai-research",
+      "version": "1.0.0",
+      "title": "OpenAI research",
+      "category": "research",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://openai.com/research/",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Configure exact official page; metadata only unless separately permitted.",
+      "item_type": "webpage",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "nature-ai-news",
+      "version": "1.0.0",
+      "title": "Nature AI news",
+      "category": "research",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://www.nature.com/subjects/artificial-intelligence",
+      "checked_at": null,
+      "recommended_interval_seconds": 43200,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Publisher terms and accessible metadata fields require review.",
+      "item_type": "webpage",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "43200 seconds"
+    },
+    {
+      "template_id": "acm-ai-news",
+      "version": "1.0.0",
+      "title": "ACM AI publications",
+      "category": "research",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://www.acm.org/publications",
+      "checked_at": null,
+      "recommended_interval_seconds": 43200,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Subscription/access boundaries must be reviewed; no full text.",
+      "item_type": "webpage",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "43200 seconds"
+    },
+    {
+      "template_id": "github-releases-template",
+      "version": "1.0.0",
+      "title": "GitHub releases (repository URL required)",
+      "category": "open_source",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://docs.github.com/en/rest/releases/releases",
+      "checked_at": null,
+      "recommended_interval_seconds": 14400,
+      "required_capabilities": [
+        "repository_url"
+      ],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Official REST endpoint is repository-specific; configure and validate a public repository URL.",
+      "item_type": "repository",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "14400 seconds"
+    },
+    {
+      "template_id": "github-security-advisories",
+      "version": "1.0.0",
+      "title": "GitHub repository advisories",
+      "category": "open_source",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://docs.github.com/en/rest/security-advisories/global-advisories",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [
+        "repository_url"
+      ],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Configure a documented public endpoint; respect API rate limits.",
+      "item_type": "repository",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "pypi-project-updates",
+      "version": "1.0.0",
+      "title": "PyPI project updates",
+      "category": "open_source",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://docs.pypi.org/api/",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [
+        "project_url"
+      ],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Project-specific API URL required; validate documented response.",
+      "item_type": "repository",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "npm-package-updates",
+      "version": "1.0.0",
+      "title": "npm package updates",
+      "category": "open_source",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://github.com/npm/registry/blob/main/docs/REGISTRY-API.md",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [
+        "package_url"
+      ],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Package-specific endpoint required; follow registry rate guidance.",
+      "item_type": "repository",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "youtube-channel-template",
+      "version": "1.0.0",
+      "title": "YouTube channel metadata (configure URL)",
+      "category": "video",
+      "provider": "agent_reach",
+      "source_type": "video",
+      "source_url": null,
+      "documentation_url": "https://support.google.com/youtube/answer/6224202",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [
+        "agent_reach"
+      ],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "External adapter disabled by default; channel access and metadata scope require review.",
+      "item_type": "video",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "external_metadata_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "bilibili-channel-template",
+      "version": "1.0.0",
+      "title": "Bilibili channel metadata (configure URL)",
+      "category": "video",
+      "provider": "agent_reach",
+      "source_type": "video",
+      "source_url": null,
+      "documentation_url": "https://www.bilibili.com/",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [
+        "agent_reach"
+      ],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Configure only an authorized public channel; adapter disabled by default.",
+      "item_type": "video",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "external_metadata_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "podcast-rss-template",
+      "version": "1.0.0",
+      "title": "Podcast publisher feed (configure URL)",
+      "category": "podcast",
+      "provider": "native_rss",
+      "source_type": "rss",
+      "source_url": null,
+      "documentation_url": "https://podcasters.apple.com/support/823-podcast-requirements",
+      "checked_at": null,
+      "recommended_interval_seconds": 43200,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Publisher feed is operator supplied; enclosure media is never downloaded.",
+      "item_type": "audio",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "43200 seconds"
+    },
+    {
+      "template_id": "linux-kernel-releases",
+      "version": "1.0.0",
+      "title": "Linux kernel releases",
+      "category": "open_source",
+      "provider": "native_rss",
+      "source_type": "atom",
+      "source_url": null,
+      "documentation_url": "https://www.kernel.org/feeds/",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Select a feed documented by kernel.org and review access conditions.",
+      "item_type": "repository",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "mozilla-releases",
+      "version": "1.0.0",
+      "title": "Mozilla releases",
+      "category": "open_source",
+      "provider": "native_rss",
+      "source_type": "atom",
+      "source_url": null,
+      "documentation_url": "https://blog.mozilla.org/en/feed/",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Confirm release feed and terms before configuring.",
+      "item_type": "repository",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "nvidia-ai-blog",
+      "version": "1.0.0",
+      "title": "NVIDIA AI blog",
+      "category": "enterprise_blog",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://blogs.nvidia.com/blog/category/deep-learning/",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Configure exact official page after terms and endpoint validation.",
+      "item_type": "webpage",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "meta-ai-blog",
+      "version": "1.0.0",
+      "title": "Meta AI research blog",
+      "category": "research",
+      "provider": "http",
+      "source_type": "webpage",
+      "source_url": null,
+      "documentation_url": "https://ai.meta.com/blog/",
+      "checked_at": null,
+      "recommended_interval_seconds": 21600,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "candidate",
+      "notes": "Configure exact official page after access and terms review.",
+      "item_type": "webpage",
+      "endpoint_verification": "configuration_required",
+      "provider_capabilities": [
+        "bounded_http_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "21600 seconds"
+    },
+    {
+      "template_id": "hacker-news-official",
+      "version": "1.0.0",
+      "title": "Hacker News official RSS",
+      "category": "news",
+      "provider": "native_rss",
+      "source_type": "rss",
+      "source_url": "https://news.ycombinator.com/rss",
+      "documentation_url": "https://news.ycombinator.com/",
+      "checked_at": "2026-12-07",
+      "recommended_interval_seconds": 1800,
+      "required_capabilities": [],
+      "rights_status": "unknown",
+      "status": "verified",
+      "notes": "Official RSS endpoint confirmed from the publisher domain; feed is metadata and outbound links only.",
+      "item_type": "article",
+      "endpoint_verification": "verified",
+      "provider_capabilities": [
+        "feed_read"
+      ],
+      "required_scopes": [],
+      "suggested_interval": "1800 seconds"
     }
   ]
 }
