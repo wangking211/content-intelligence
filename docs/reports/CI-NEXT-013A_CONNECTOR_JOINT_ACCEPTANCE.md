@@ -18,9 +18,9 @@ publisher authentication by hash, real Agent invocation, or human approval.
 
 | Gate | Status | Evidence / limit |
 |---|---|---|
-| A01 Baseline and workflow evidence | PARTIAL | CI 013 workflow `47750382345` passed its four Python 3.11/3.12 OS jobs. MindOS run `47750401661` is failed but the GitHub integration returns `jobs: []` and its private logs are inaccessible. RI run `47743232012` failed at source-hash audit. |
+| A01 Baseline and workflow evidence | PARTIAL | CI 013 workflow `47750382345` passed its four Python 3.11/3.12 OS jobs. MindOS run `47750401661` and post-push run `47756150343` are failed; both return `total_count=0, jobs=[]`, and log downloads return 404 through the connected GitHub API, so the failure step cannot be verified. RI run `47743232012` failed at source-hash audit; the seven source drift entries are now reconciled locally. |
 | A02 CI producer and A/B/C/D | PARTIAL | Existing producer, Data Hub, rights downgrade, withdrawal, pointer, and Newsroom reader component suites are present. This turn did not execute a single shared A/B/C/D harness spanning all three repositories. No live approved right was added. |
-| A03 MindOS workflow diagnosis | PARTIAL | The connector is now statically registered and invoked through the existing capability gateway. The prior workflow's concrete failing step remains unavailable because the run has no retrievable job records/logs. |
+| A03 MindOS workflow diagnosis | PARTIAL | The connector is now statically registered and invoked through the existing capability gateway. The prior and post-push workflows have no retrievable job records/logs (`jobs=[]`, logs 404), so their concrete failure causes remain unknown. |
 | A04 RI migrations and source audit | PARTIAL | Seven stale `legacy/aibookskill/` hashes were reconciled after reviewing their committed file history; `python scripts/check_source_hashes.py` reports 40 files OK. No SQL migration or applied migration hash was changed. A clean install/upgrade migration matrix was not run. |
 | A05 Trust and scope | PARTIAL | MindOS accepts dataset/topic only, obtains tenant/workspace/actor from authenticated gateway context, and reads only the configured service root. It requires expected store, workspace allowlist, bounded pointer age, and is disabled by default. Deployment ACL and publisher transfer identity remain operator-owned and unconfigured here. |
 | A06 Registered connector | PARTIAL | Existing gateway test invokes `content_intelligence.snapshot.read`; malicious extra path input is blocked. Tenant capability definition and deployment config must still be seeded by an administrator. |
@@ -40,6 +40,7 @@ publisher authentication by hash, real Agent invocation, or human approval.
 - RI `tests/unit/test_content_intelligence_import.py`: **12 passed**.
 - RI `python scripts/check_source_hashes.py`: **SOURCE_HASHES ok (40 files)**.
 - CI `tests/test_ci009_research.py tests/test_ci011_data_hub.py`: **40 passed**.
+- After push, GitHub reports MindOS workflow run `47756150343` as failed with zero visible jobs; the GitHub API cannot retrieve its logs. CI and RI returned no push workflow runs for their new commits through the connected GitHub workflow lookup.
 - MindOS test command required the repository's sibling platform source packages on `PYTHONPATH`; the first run without those source roots failed collection because `ai_platform_sqlalchemy_adapter` was not installed. No production `sys.path` workaround was added.
 
 ## Operational boundary
