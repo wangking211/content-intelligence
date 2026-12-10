@@ -791,11 +791,14 @@ class PostgresStorage(SQLiteStorage):
             return lambda values: _PostgresRow(values, names)
 
         try:
-            connection = psycopg.connect(dsn, row_factory=row_factory)
+            # Statements outside an explicit transaction must commit on their own.
+            # Otherwise a preceding read (for example a checkpoint lookup) opens an
+            # implicit transaction and every later "with self.db" block becomes a
+            # savepoint that is rolled back when the connection closes.
+            connection = psycopg.connect(dsn, autocommit=True, row_factory=row_factory)
             self.db = _PostgresConnection(connection)
             if read_only:
                 self.db.execute("SET default_transaction_read_only = on")
-                connection.commit()
             else:
                 self._initialize_schema()
         except Exception as exc:

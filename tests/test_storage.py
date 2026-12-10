@@ -297,6 +297,10 @@ def test_postgres_storage_contract_when_configured():
     identity = content_identity(value)
     store = PostgresStorage(dsn)
     try:
+        # Regression: a read before the first write must not turn later writes into
+        # savepoints of an implicit transaction that is rolled back on close.
+        assert store.get(identity) is None
+        assert store.get_checkpoint("pg_contract_source") is None
         assert store.put(dataset, value) == "inserted"
         assert store.get(identity)["title"] == "PostgreSQL contract"
         assert store.query(dataset, "article")[0]["id"] == identity
@@ -304,6 +308,12 @@ def test_postgres_storage_contract_when_configured():
         assert store.change_page(0, 20)["high_water_mark"] >= 2
         store.checkpoint("pg_contract_source", "cursor-1")
         assert store.get_checkpoint("pg_contract_source") == "cursor-1"
+        observer = PostgresStorage(dsn, read_only=True)
+        try:
+            assert observer.get(identity)["title"] == "PostgreSQL contract"
+            assert observer.get_checkpoint("pg_contract_source") == "cursor-1"
+        finally:
+            observer.close()
     finally:
         store.withdraw(identity, "TEST_CLEANUP")
         store.close()
