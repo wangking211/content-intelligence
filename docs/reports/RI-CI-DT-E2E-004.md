@@ -2,7 +2,7 @@
 
 日期：2026-12-15  
 CI baseline：`62ddea9`（运行代码 `0214ee5`，本轮无 CI 产品代码变更）  
-RI code：`d9efdaf`  
+RI code：`2c39733`  
 DT baseline：`68ff40f`  
 状态：**PARTIAL / BLOCKED_ENV / BLOCKED_OWNER**
 
