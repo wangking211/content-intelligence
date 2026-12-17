@@ -3,6 +3,7 @@ from content_intelligence.storage import FileStorage, HybridStorage, SQLiteStora
 import hashlib
 import sqlite3
 import os
+from pathlib import Path
 import pytest
 
 
@@ -109,10 +110,22 @@ def test_hybrid_quarantines_uncommitted_file_and_recovers_committed_mirror(tmp_p
     assert not orphan.exists()
     assert list((tmp_path / "quarantine").glob("*.json"))
     recovered.close()
-import sqlite3
-from pathlib import Path
 
-from content_intelligence.storage import SQLiteStorage
+
+def test_hybrid_keeps_assets_for_multiple_items(tmp_path):
+    store = HybridStorage(tmp_path)
+    first = permitted_item()
+    first["source"]["url"] = "https://example.org/first"
+    second = permitted_item()
+    second["source"]["external_id"] = "entry-2"
+    second["source"]["url"] = "https://example.org/second"
+    second["content_text"] = "Second licensed body"
+    assert store.put("news", first) == "inserted"
+    assert store.put("news", second) == "inserted"
+    for saved in store.query("news"):
+        path = saved["assets"][0]["path"]
+        assert (tmp_path / path).is_file(), path
+    store.close()
 
 
 def test_sqlite_migration_backs_up_and_preserves_legacy_rows(tmp_path):

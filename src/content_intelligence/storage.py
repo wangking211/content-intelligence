@@ -876,7 +876,21 @@ class HybridStorage:
                 _atomic_json(self.files._item_path(member, identity, old_revision), old_item)
             _atomic_json(self.files.root / "datasets" / member / "items" / identity / "latest.json",
                          {"revision": revision, "content_hash": digest, "last_seen": committed.get("last_seen")})
-        referenced = {asset["path"] for _, old_item in history for asset in old_item.get("assets", [])}
+        # Quarantine only assets that are unreferenced across the whole index,
+        # not merely across the item currently being written.
+        referenced: set[str] = set()
+        for _row in self.index.db.execute("SELECT payload FROM items"):
+            try:
+                payload_row = json.loads(_row[0])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload_row, dict):
+                continue
+            referenced.update(
+                str(asset.get("path"))
+                for asset in payload_row.get("assets", [])
+                if isinstance(asset, dict) and asset.get("path")
+            )
         _quarantine_unreferenced_assets(self.root, referenced)
         return status
 
